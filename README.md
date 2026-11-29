@@ -680,7 +680,7 @@ Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc36
 
 ## ☕ Support
 
-If NetDisc360 brought your game library to your Xbox 360, you can [buy me a coffee](https://buymeacoffee.com/BMC_USERNAME). Thank you!
+If NetDisc360 brought your game library to your Xbox 360, you can [buy me a coffee](https://buymeacoffee.com/marcusisdahl). Thank you!
 
 ## 📄 License
 
