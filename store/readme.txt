@@ -33,4 +33,5 @@ To set up the console:
 Faster loading: the lines read_kb=256 and rcv_kb=64 in NetDisc360.ini. See
 Speed on the GitHub page.
 
-NetDisc360 is MIT licensed (LICENSE.txt). It isn't affiliated with Microsoft.
+NetDisc360 is free software under the GNU GPL v3.0 or later (LICENSE.txt).
+It isn't affiliated with or endorsed by Microsoft. Use it at your own risk.

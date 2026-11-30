@@ -14,7 +14,7 @@
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Tests" src="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Adev"><img alt="Tests on the dev branch" src="https://img.shields.io/github/actions/workflow/status/marcusisdahl/NetDisc360/ci.yml?branch=dev&label=dev"></a>
   <a href="#docker"><img alt="Runs on Windows or Docker" src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20Docker-73B8FF"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+  <a href="#-license"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/license-GPL--3.0-lightgrey"></a>
 </p>
 
 <p align="center">
@@ -678,8 +678,12 @@ Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc36
 - [miniz](https://github.com/richgel999/miniz) (MIT, `third_party/miniz/LICENSE`) for compressed games and `.zip` archives, and the [LZMA SDK](https://www.7-zip.org/sdk.html) by Igor Pavlov (public domain, `third_party/lzma/lzma-sdk.txt`) for `.7z` archives.
 - [Lucide](https://lucide.dev) icons (ISC, `third_party/lucide/LICENSE`) for the dashboard. Its covers come from [XboxUnity](https://xboxunity.net), through the [XboxUnity-Scraper](https://github.com/UncreativeXenon/XboxUnity-Scraper) archive.
 
-Xbox and Xbox 360 are trademarks of Microsoft. This project is not affiliated with Microsoft, cOz or Team Phoenix. Use it only with games you own.
+## ☕ Support
 
-## License
+If NetDisc360 brought your game library to your Xbox 360, you can [buy me a coffee](https://buymeacoffee.com/marcusisdahl). Thank you!
 
-MIT, see [LICENSE](LICENSE). The files in `third_party/` keep their own licenses.
+## 📄 License
+
+GNU General Public License v3.0 or later, see [LICENSE](LICENSE), with an [extra permission](LICENSE-XDK-EXCEPTION.md) to link the Xbox builds against the Xbox 360 SDK's libraries. The code in `third_party/` keeps its own licenses, all compatible: Dear ImGui, iso2god-rs and miniz (MIT), the Roboto font (Apache 2.0), Lucide (ISC) and the LZMA SDK (public domain). The System Link list in `data/systemlink.json`, and `server/systemlink.cpp` made from it, are under CC BY-SA 4.0 ([data/README.md](data/README.md#licence)). No Microsoft code, firmware or Xbox 360 SDK files are included, and neither is NetISO's `NetISO.xex`.
+
+Not affiliated with or endorsed by Microsoft, cOz or Team Phoenix. Xbox, Xbox 360 and Xbox Live are trademarks of Microsoft. NetDisc360 loads a plugin on your console, writes to Aurora's game list and settings over FTP, and patches `NetISO.xex` in memory when it's loaded; use it at your own risk, and only with games you own.
