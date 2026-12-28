@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     NetDisc360's public statistics page: what everyone who said yes sent, added up (see ../src/worker.js). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetDisc360 statistics</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f3f4f6; --panel: #fff; --line: #e3e5e9; --text: #1c1e22; --muted: #5d6470; --faint: #959ca8;
+  --accent: #107c10; --bar: #2f6fd6; --grid: #eceef1;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121417; --panel: #1b1e22; --line: #2a2e34; --text: #e8eaed; --muted: #a0a7b1; --faint: #69707a; --accent: #5cc35c; --bar: #6fa1ff; --grid: #262a2f; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 40px 20px 60px; }
+h1 { font-size: 28px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0 0 12px; }
+p { margin: 0 0 8px; color: var(--muted); }
+a { color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 28px 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.tile .n { font-size: 30px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .l { color: var(--muted); font-size: 13px; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+@media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
+.bar { display: grid; grid-template-columns: 9em 1fr 3em; gap: 10px; align-items: center; margin: 6px 0; font-size: 14px; }
+.bar i { display: block; height: 10px; border-radius: 5px; background: var(--bar); min-width: 2px; }
+.bar span:last-child { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.days { display: flex; align-items: flex-end; gap: 3px; height: 120px; border-bottom: 1px solid var(--grid); }
+.days i { flex: 1; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 1px; }
+.axis { display: flex; justify-content: space-between; color: var(--faint); font-size: 12px; margin-top: 4px; }
+.note { margin-top: 28px; font-size: 13px; }
+.error { color: #c42b1c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>NetDisc360 statistics</h1>
+  <p>Totals from everyone who chose to share anonymous statistics, over the last 30 days.</p>
+  <div class="tiles" id="tiles"><div class="card tile"><div class="n">&hellip;</div><div class="l">Loading</div></div></div>
+  <div class="card" style="margin-bottom:12px"><h2>Installs that reported each day</h2><div class="days" id="days"></div><div class="axis" id="axis"></div></div>
+  <div class="cols">
+    <div class="card"><h2>Versions</h2><div id="versions"></div></div>
+    <div class="card"><h2>Systems</h2><div id="systems"></div></div>
+    <div class="card"><h2>Kinds of games</h2><div id="kinds"></div></div>
+    <div class="card"><h2>Features in use</h2><div id="features"></div></div>
+  </div>
+  <p class="note">Each NetDisc360 that shares sends only these totals, once a day: how many games and consoles it has and of what kind, how much it has streamed and how fast at most, how many games it has started and the hours played, its version and system, and which of its features are on. Never game names, gamertags, console names, folders or addresses. You can turn it off any time in NetDisc360's Settings, and the install's numbers are removed from here. <a href="https://github.com/marcusisdahl/NetDisc360">NetDisc360 on GitHub</a></p>
+</main>
+<script>
+const Systems = { 'windows-11': 'Windows 11', 'windows-10': 'Windows 10', windows: 'Windows (older)', docker: 'Docker', linux: 'Linux', macos: 'macOS', other: 'Other' };
+const Kinds = { iso: 'ISO', extracted: 'Extracted', god: 'Games on Demand', compressed: 'Compressed', xbox1: 'Original Xbox' };
+const Features = { tray: 'Runs in the tray', password: 'Dashboard password', otherDevices: 'Open to other devices', sync: 'Sync between computers', saveBackups: 'Save backups',
+  savesFollow: 'Saves follow the profile', tuAuto: 'Title updates by themselves', updateCheck: 'Looks for updates', updateAuto: 'Installs updates by itself',
+  auroraScripts: 'Aurora scripts', tidyAurora: 'Tidies Aurora\u2019s list', autoOff: 'Turns consoles off', showName: 'Shows console names', skipInstalled: 'Leaves out installed games', wake: 'Wake the PC' };
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const num = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
+const size = gb => gb >= 1000 ? num(gb / 1000) + ' TB' : num(gb) + ' GB';
+function bars(box, list, label) {
+  box.replaceChildren();
+  const most = Math.max(1, ...list.map(x => x.count));
+  if (!list.length) box.append(el('p', null, 'Nothing yet.'));
+  for (const x of list) {
+    const row = el('div', 'bar'), fill = el('i');
+    fill.style.width = (x.count / most * 100) + '%';
+    const track = el('div'); track.append(fill);
+    row.append(el('span', null, label(x.name)), track, el('span', null, num(x.count)));
+    box.append(row);
+  }
+}
+fetch('/v1/summary').then(r => r.json()).then(s => {
+  const tiles = document.getElementById('tiles');
+  tiles.replaceChildren();
+  for (const [n, l] of [[num(s.installs), 'NetDisc360 installs'], [num(s.games), 'games in their libraries'], [num(s.consoles), 'consoles'],
+                        [size(s.streamedGB), 'streamed to consoles'], [num(s.gameStarts), 'games started'], [num(s.hoursPlayed || 0), 'hours played'],
+                        [num(s.peakMBps || 0) + ' MB/s', 'top speed']]) {
+    const t = el('div', 'card tile'); t.append(el('div', 'n', n), el('div', 'l', l)); tiles.append(t);
+  }
+  const days = document.getElementById('days'), most = Math.max(1, ...s.daily.map(d => d.installs));
+  for (const d of s.daily) { const b = el('i'); b.style.height = (d.installs / most * 100) + '%'; b.title = d.day + ': ' + d.installs; days.append(b); }
+  const axis = document.getElementById('axis');
+  axis.append(el('span', null, s.daily[0].day), el('span', null, 'today'));
+  bars(document.getElementById('versions'), s.versions, v => 'v' + v);
+  bars(document.getElementById('systems'), s.systems, o => Systems[o] || o);
+  bars(document.getElementById('kinds'), Object.entries(s.kinds || {}).filter(([, n]) => n).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count), k => Kinds[k] || k);
+  bars(document.getElementById('features'), s.features || [], f => Features[f] || f);
+}).catch(() => {
+  document.getElementById('tiles').replaceChildren(el('p', 'error', 'The statistics couldn\u2019t be loaded. Try again in a minute.'));
+});
+</script>
+</body>
+</html>
