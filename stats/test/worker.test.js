@@ -82,3 +82,71 @@ test("only the API is answered without the page's files", async () => {
   assert.equal((await call("GET", "/v1/report")).status, 404);
   assert.equal((await call("GET", "/")).status, 404);
 });
+
+test("play requires an increase, counts installs once, and expires at UTC day boundaries", async () => {
+  clock = Date.UTC(2026, 10, 30);
+  const { call, tally } = setup();
+  const send = (n, gameStarts) => call("POST", "/v1/report", report(n, { gameStarts }));
+  const counts = async () => {
+    const s = await tally.work(clock);
+    return [s.installs, s.reporting7, s.active7, s.active30, s.starts7];
+  };
+  await send(1, 900);
+  await send(2, 99);
+  await send(1, 2000); // Too soon.
+  assert.deepEqual(await counts(), [2, 2, 0, 0, 0]);
+  clock += DAY / 2;
+  await send(1, 903);
+  clock += DAY / 2;
+  await send(1, 907);
+  await send(2, 99);
+  assert.deepEqual(await counts(), [2, 2, 1, 1, 7]);
+  clock += DAY;
+  await send(1, 1); // Reset is a new baseline.
+  await send(2, 100);
+  assert.deepEqual(await counts(), [2, 2, 2, 2, 8]);
+  clock += 5 * DAY;
+  assert.deepEqual(await counts(), [2, 2, 1, 2, 1]);
+  clock += DAY;
+  assert.deepEqual(await counts(), [2, 2, 0, 2, 0]);
+  clock += DAY;
+  await send(1, 15); // Earlier reading is outside the week.
+  assert.deepEqual(await counts(), [2, 1, 0, 2, 0]);
+  clock += 22 * DAY;
+  assert.deepEqual(await counts(), [2, 0, 0, 1, 0]);
+  clock += DAY;
+  await send(2, 2000); // Long absence.
+  assert.deepEqual(await counts(), [2, 1, 0, 0, 0]);
+});
+
+test("opt-out clears activity, cached summary and all chart contributions", async () => {
+  const { call, storage } = setup();
+  for (let day = 0; day < 36; day++) {
+    clock += DAY;
+    await call("POST", "/v1/report", report(1, { gameStarts: day }));
+    if (day === 32) await call("POST", "/v1/report", report(2));
+  }
+  const summary = async () => (await call("GET", "/v1/summary")).json();
+  const s = await summary();
+  assert.equal(s.daily.reduce((n, d) => n + d.installs, 0), 31);
+  assert.equal(s.active7, 1);
+  assert.equal(s.starts7, 6);
+  assert.equal(JSON.stringify(s).includes(id(1)), false);
+  await call("DELETE", "/v1/report/" + id(1));
+  const after = await summary();
+  assert.equal(storage.data.has("i:" + id(1)), false);
+  assert.deepEqual([after.active7, after.starts7, after.active30], [0, 0, 0]);
+  assert.deepEqual(after.daily.filter(d => d.installs), [s.daily.at(-4)].map(d => ({ ...d, installs: 1 })));
+});
+
+test("older saved reports and their daily totals still count exactly once", async () => {
+  clock = Date.UTC(2026, 11, 28, 12);
+  const { storage, call, tally } = setup();
+  await storage.put({ ["i:" + id(5)]: { ...report(5), at: clock - DAY / 2, day: "2026-12-28" }, "d:2026-12-28": 1 });
+  await call("POST", "/v1/report", report(5, { gameStarts: 9 }));
+  clock += DAY;
+  await call("POST", "/v1/report", report(5, { gameStarts: 9 }));
+  const s = await tally.work(clock);
+  assert.deepEqual(s.daily.slice(-2).map(d => d.installs), [1, 1]);
+  assert.deepEqual([s.active7, s.active30, s.starts7], [1, 1, 2]);
+});

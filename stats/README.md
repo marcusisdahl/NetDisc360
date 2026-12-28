@@ -29,7 +29,7 @@ Exactly this, which **Settings, Statistics** shows as it is:
 ```
 
 - `install`: a random id, made when you say yes and thrown away when you say
-  no. It only keeps one NetDisc360 from counting twice.
+  no. It lets the Worker count each install once and compare its reports.
 - `os`: one of `windows-11`, `windows-10`, `windows`, `docker`, `linux`,
   `macos`, `other`.
 - `kinds`: how many games are ISOs, extracted, Games on Demand, compressed
@@ -49,13 +49,41 @@ the totals after 30 days and is forgotten after 180.
 In Docker, `NETDISC_STATS=yes` or `no` answers the question before it's
 asked.
 
+## How activity is counted
+
+The public page counts installs. One person can run several installs, and
+several people can play on the same one. All windows use UTC calendar days,
+including today.
+
+- `installs` and `reporting7` count installs that reported in the last
+  30 and 7 days respectively. Each day's chart counts an install once.
+- `active7` and `active30` count installs whose game start total went up
+  between two reports within the last 7 or 30 days. The page divides each
+  count by the number of installs reporting in that same window.
+- `starts7` adds up the confirmed increases within the last 7 days. The
+  first report sets a baseline. A counter reset starts a new baseline.
+  A gap across a window boundary can leave some real play uncounted.
+- Games, consoles and settings come from the most recent report per
+  install. Game starts, hours and data streamed include the full history
+  reported by those installs. Top speed is the highest of their peaks.
+
+No new fields are sent. Alongside each latest report the Worker stores a
+30-bit record of reporting days, the earlier report day for the last
+increase and up to seven daily totals of confirmed increases. These are
+trimmed on the next report and expire from the counts even without a new
+report. They are removed with that install on opt-out. Older anonymous
+daily totals from before the update expire from the chart after 30 days.
+The public summary contains aggregates only and can be cached for ten
+minutes. When there are no reports, the optional sample runs in the
+browser and never submits anything to the Worker.
+
 ## API
 
 | Call | What it does |
 | --- | --- |
 | `POST /v1/report` | Takes a report like the one above (once per install in 12 hours). |
 | `DELETE /v1/report/<install>` | Forgets an install. |
-| `GET /v1/summary` | Everyone's totals over the last 30 days: installs, games, consoles, streamed GB, game starts, versions, systems and installs per day. |
+| `GET /v1/summary` | Totals for reporting installs, confirmed activity, category counts and daily reports. |
 | `GET /` | The public statistics page (`public/index.html`). |
 
 ## Deploy

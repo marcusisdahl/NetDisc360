@@ -1,97 +1,543 @@
-<!DOCTYPE html>
-<!-- SPDX-License-Identifier: GPL-3.0-or-later
-     NetDisc360's public statistics page: what everyone who said yes sent, added up (see ../src/worker.js). -->
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
 <title>NetDisc360 statistics</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111f34'/%3E%3Cg fill='none' stroke='%2373b8ff' stroke-width='2'%3E%3Ccircle cx='17' cy='16' r='10'/%3E%3Ccircle cx='17' cy='16' r='2'/%3E%3Cpath d='M17 10a6 6 0 0 1 5 9M2 15h4' stroke='%233ed9bc'/%3E%3C/g%3E%3C/svg%3E">
+<script>
+const root=document.documentElement, system=matchMedia('(prefers-color-scheme: dark)');
+let choice;
+try { choice=localStorage.getItem('nd-theme') } catch {}
+function theme(){ root.dataset.theme=choice||(system.matches?'dark':'light') }
+theme(); system.onchange=theme;
+</script>
 <style>
-:root {
-  color-scheme: light dark;
-  --bg: #f3f4f6; --panel: #fff; --line: #e3e5e9; --text: #1c1e22; --muted: #5d6470; --faint: #959ca8;
-  --accent: #107c10; --bar: #2f6fd6; --grid: #eceef1;
+:root{color-scheme:light;--bg:#f3f4f6;--card:#fff;--line:#dfe4ea;--ink:#152235;--sub:#566478;--track:#eaf0f4;--teal:#06796e;--sea:#079b8c;--blue:#2469b9;--sky:#438ce4;--mint:#dcf7f1;--ice:#e5f0ff;--green:#107c10;--lime:#e2f6e7;--shadow:0 2px 4px #142d4505}
+:root[data-theme=dark]{color-scheme:dark;--bg:#121417;--card:#1b1e22;--line:#30363e;--ink:#edf1f6;--sub:#adb8c7;--track:#2b323b;--teal:#3ed9bc;--sea:#3ed9bc;--blue:#8ac5ff;--sky:#73b8ff;--mint:#183b38;--ice:#20344e;--green:#82d881;--lime:#203b2b;--shadow:none}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-padding-top:88px}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,ul{margin:0}
+h1{font-size:clamp(30px,3.35vw,44px);letter-spacing:-.04em;line-height:1.16}
+h2,h3{font-size:18px;line-height:1.3;letter-spacing:-.02em}
+a{color:var(--teal);text-underline-offset:3px}
+svg{display:block}
+.i{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+button{font:inherit;cursor:pointer;color:inherit;border:0;padding:0;background:none}
+button:disabled{cursor:wait;opacity:.65}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid var(--sky);outline-offset:3px}
+.wrap{width:min(1160px,92%);margin:auto}
+.flex,.btn,h2,h3,.label,.brand,nav,.actions,.range,.row{display:flex;align-items:center;gap:10px}
+.row{justify-content:space-between}
+.btn,.actions a,.brand{font-weight:600;text-decoration:none}
+.btn{justify-content:center;min-height:38px;padding:0 13px;border-radius:9px;font-size:14px;gap:7px}
+.btn .i,.actions .i{width:18px;height:18px}
+.btn:hover,.actions a:hover{background:var(--track)}
+header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);z-index:5}
+header .wrap{height:67px;gap:clamp(16px,4vw,62px)}
+.brand{font-size:21px;font-style:italic;font-weight:800;color:var(--ink);letter-spacing:-.8px;white-space:nowrap}
+.brand b{color:var(--teal)}
+nav{height:100%;gap:28px}
+nav a{display:grid;align-items:center;height:100%;position:relative;color:var(--sub);text-decoration:none;font-size:14px;font-weight:600}
+nav a:hover,nav [aria-current]{color:var(--teal)}
+nav [aria-current]:after{content:"";position:absolute;bottom:0;inset-inline:0;height:3px;background:var(--sea);border-radius:2px}
+.actions{margin-left:auto;font-size:14px;gap:14px}
+.actions a{color:var(--ink);padding:8px;border-radius:8px;gap:7px}
+#theme{width:38px;border:1px solid var(--line)}
+[data-theme=dark] .moon,[data-theme=light] .sun{display:none}
+#exit,#preview{background:var(--mint);color:var(--teal)}
+#exit:hover,#preview:hover{box-shadow:inset 0 0 0 1px}
+.hero{position:relative;overflow:hidden;isolation:isolate;margin:26px 0 20px;padding:34px 36px;border-radius:18px;color:white;background:radial-gradient(ellipse 40% 145% at 83% 80%,#186462aa,transparent),linear-gradient(112deg,#101d32,#142e48 75%,#102c41)}
+.art{position:absolute;height:100%;right:0;top:0;z-index:-1}
+.hero p{color:#d0dfec;margin:8px 0 20px;font-size:16px}
+.meta{min-height:34px;gap:16px;color:#c8d9e7;font-size:13px}
+.meta span{display:flex;align-items:center;gap:9px}
+.meta span:before{content:"";width:7px;height:7px;border-radius:50%;background:#76e78e;box-shadow:0 0 0 4px #69d88b1a}
+.meta .btn{color:#f4faff;background:#ffffff0c;border:1px solid #ffffff42;min-height:34px;font-size:13px}
+.meta .btn:hover{background:#ffffff24}
+.grid,.tiles,.charts,#features ul{display:grid;gap:16px}
+.grid,#features ul{grid-template-columns:repeat(2,minmax(0,1fr))}
+.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
+.charts{grid-template-columns:minmax(0,1.94fr) minmax(340px,1fr);margin:16px 0}
+.card{background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:14px;padding:22px;min-width:0}
+.label{font-size:14px;color:var(--sub);font-weight:600;gap:10px}
+.tile{padding:18px 21px}
+.tile strong{display:block;font-size:clamp(30px,2.6vw,38px);line-height:1.2;letter-spacing:-.035em;margin-top:9px;overflow-wrap:anywhere}
+small{color:var(--sub);font-size:.55em;letter-spacing:0;font-weight:600}
+.badge{flex:none;display:grid;place-items:center;color:var(--teal);background:var(--mint);width:34px;height:34px;border-radius:10px}
+.tile:nth-child(even) .badge,#play .tile:last-child .badge{color:var(--blue);background:var(--ice)}
+.tile:nth-child(3) .badge,#play .tile:first-child .badge{color:var(--green);background:var(--lime)}
+#play{grid-template-columns:repeat(3,minmax(0,1fr))}
+#play .tile:nth-child(2) .badge{color:var(--teal);background:var(--mint)}
+.note,.empty,#peak,footer{font-size:14px;color:var(--sub)}
+.note{margin-top:6px}
+.section{font-size:23px;margin:32px 0 16px;letter-spacing:-.5px}
+h2 .i,h3 .i{color:var(--teal)}
+.range{flex:none;white-space:nowrap;padding:3px;background:var(--bg);border-radius:9px;gap:2px}
+.range button{font-size:13px;color:var(--sub);padding:5px 10px;border-radius:7px;font-weight:600;min-height:32px}
+.range button[aria-pressed=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 5px #0b192326,inset 0 0 0 1px var(--line)}
+#donut{display:grid;place-items:center;background:conic-gradient(var(--sea) var(--pct),var(--track) 0);border-radius:50%;width:114px;height:114px;flex-shrink:0}
+#donut b{display:grid;place-items:center;background:var(--card);border-radius:50%;width:78%;height:78%;font-size:21px;letter-spacing:-.6px}
+#ratio{font-size:27px;font-weight:700;line-height:1.2;overflow-wrap:anywhere;letter-spacing:-.7px}
+.share{gap:22px;margin:22px 0}
+.share p{color:var(--sub);font-size:14px;margin-top:4px}
+#method{border-top:1px solid var(--line);padding-top:15px;font-size:13px}
+#plot{position:relative;margin:24px 5px 32px 0;height:166px;font-size:12px;color:var(--sub);display:grid;place-items:center}
+#graph{position:absolute;inset:0;display:flex;align-items:stretch}
+#graph>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#graph button{flex:1;position:relative;touch-action:pan-y}
+#graph button:focus-visible{outline-offset:0;outline-width:2px}
+.tick{position:absolute;width:100%;border-top:1px dashed var(--line)}
+.tick span{position:absolute;right:calc(100% + 10px);transform:translateY(-55%)}
+.x{position:absolute;top:calc(100% + 9px);white-space:nowrap;transform:translateX(-50%)}
+#tip{position:absolute;z-index:1;transform:translate(-50%,-100%);white-space:nowrap;background:var(--ink);color:var(--card);font-weight:600;border-radius:7px;padding:6px 10px;pointer-events:none;box-shadow:var(--shadow)}
+#graph .chosen:after{content:"";position:absolute;top:var(--y);left:50%;transform:translate(-50%,-50%);width:9px;height:9px;border-radius:50%;background:var(--sea);border:2px solid var(--card);box-shadow:0 0 0 4px #2abf9e36}
+#waiting{pointer-events:none;position:relative;text-align:center;background:var(--card);padding:6px 20px;font-size:14px;border-radius:12px}
+#waiting b{color:var(--ink);font-size:16px}
+#preview{pointer-events:auto;margin:10px auto 0}
+#peak{font-size:13px;min-height:20px}
+ul{list-style:none;padding:0}
+.bars ul{margin-top:17px;display:grid;gap:15px}
+.bars li{font-size:14px}
+.bars li .row>span:first-child{overflow-wrap:anywhere}
+.bars em{font-style:normal;color:var(--sub);margin-left:10px;display:inline-block;min-width:53px;text-align:right}
+.bars b{font-weight:600;white-space:nowrap}
+.track{margin-top:6px;background:var(--track);height:8px;border-radius:5px;overflow:hidden}
+.track div{height:100%;border-radius:inherit;background:var(--sea)}
+.bars:nth-child(even) .track div,#features .track div{background:var(--sky)}
+#features ul{column-gap:40px;row-gap:19px}
+.empty{margin-top:14px}
+#privacy{margin:28px 0 0}
+#privacy p{margin:10px 0 0;max-width:100ch}
+#privacy h2,#privacy strong{color:var(--ink)}
+footer .row{padding:20px 0 36px;flex-wrap:wrap}
+footer a{font-weight:600}
+#error{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+#error button{background:var(--mint);color:var(--teal)}
+@media(max-width:1050px){
+.art{right:-28px;mask-image:linear-gradient(90deg,transparent 8%,black 45%)}
+.hero{padding:28px}
+.hero p{max-width:54%}
+.tile .label{gap:7px;font-size:13px}
+.tile .badge{width:28px;height:28px}
+.tile.card{padding:16px 13px}
+nav{gap:16px}
+.card{padding:17px}
+.charts{grid-template-columns:minmax(0,1fr) 340px}
 }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #121417; --panel: #1b1e22; --line: #2a2e34; --text: #e8eaed; --muted: #a0a7b1; --faint: #69707a; --accent: #5cc35c; --bar: #6fa1ff; --grid: #262a2f; }
+@media(max-width:850px){
+.charts{grid-template-columns:1fr}
+.share{margin:15px 0}
+#donut{width:94px;height:94px}
+#donut b{font-size:17px}
+.art{height:86%;top:7%;right:-20px}
+nav{display:none}
+.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+.tile .label{font-size:14px}
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; }
-main { max-width: 960px; margin: 0 auto; padding: 40px 20px 60px; }
-h1 { font-size: 28px; margin: 0 0 4px; }
-h2 { font-size: 16px; margin: 0 0 12px; }
-p { margin: 0 0 8px; color: var(--muted); }
-a { color: var(--accent); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 28px 0; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
-.tile .n { font-size: 30px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.tile .l { color: var(--muted); font-size: 13px; }
-.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
-@media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
-.bar { display: grid; grid-template-columns: 9em 1fr 3em; gap: 10px; align-items: center; margin: 6px 0; font-size: 14px; }
-.bar i { display: block; height: 10px; border-radius: 5px; background: var(--bar); min-width: 2px; }
-.bar span:last-child { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
-.days { display: flex; align-items: flex-end; gap: 3px; height: 120px; border-bottom: 1px solid var(--grid); }
-.days i { flex: 1; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 1px; }
-.axis { display: flex; justify-content: space-between; color: var(--faint); font-size: 12px; margin-top: 4px; }
-.note { margin-top: 28px; font-size: 13px; }
-.error { color: #c42b1c; }
+@media(max-width:660px){
+.wrap{width:calc(100% - 28px)}
+header .wrap{height:58px;gap:6px}
+html{scroll-padding-top:72px}
+.actions{gap:6px}
+.actions a span{display:none}
+.brand{font-size:18px;gap:6px}
+.brand svg{width:32px}
+.btn{font-size:13px;padding:0 9px}
+#exit{line-height:1.2}
+.hero{margin:16px 0 12px;padding:21px 18px;border-radius:14px}
+.hero p{font-size:14px;max-width:60%;margin:8px 0 16px}
+.art{height:auto;width:77%;top:50%;transform:translateY(-50%);right:-4%;mask-image:linear-gradient(90deg,transparent 34%,black 51%)}
+h1{font-size:clamp(24px,6.5vw,30px)}
+.grid,#features ul{grid-template-columns:1fr}
+.grid,.tiles,.charts{gap:12px}
+.charts{margin:12px 0}
+.tile .label{font-size:13px;gap:7px}
+.tile .badge{height:26px;width:26px;border-radius:7px}
+.badge .i{width:17px;height:17px}
+.tile{padding:13px}
+.tile strong{font-size:26px}
+#play{grid-template-columns:1fr;gap:0;background:var(--card);padding:0 15px;border:1px solid var(--line);border-radius:14px}
+#play .tile{display:grid;grid-template-columns:1fr auto;align-items:center;gap:5px;padding:13px 0;border:none;border-radius:0;box-shadow:none}
+#play .tile+.tile{border-top:1px solid var(--line)}
+#play strong{margin:0;font-size:21px;text-align:right;max-width:46vw}
+#play .note{grid-column:1/-1;margin:0 0 0 33px;font-size:13px}
+#play small{font-size:14px}
+h2,h3{font-size:16px}
+.charts .row h2{font-size:16px}
+.meta{gap:12px;flex-wrap:wrap}
+.meta .btn,.meta{font-size:12px}
+.range button{padding:5px 8px}
+#plot{margin-right:0}
+#waiting{padding:3px 6px}
+.section{margin:24px 0 12px;font-size:20px}
+}
+@media(max-width:520px){
+.art{width:69%;top:51%;right:-4%}
+h1{font-size:clamp(23px,6.1vw,28px)}
+.wide{display:none}
+}
+@media(max-width:450px){
+.hero p{max-width:61%}
+.card{padding:14px}
+.tile.card{padding:13px 11px}
+.tile .label{font-size:12.5px}
+#play .label{font-size:14px}
+.range button{font-size:12px}
+.charts .row h2 .i{display:none}
+}
+@media(forced-colors:active){.track div{background:Highlight}.range [aria-pressed=true]{outline:2px solid}}
 </style>
 </head>
-<body>
-<main>
-  <h1>NetDisc360 statistics</h1>
-  <p>Totals from everyone who chose to share anonymous statistics, over the last 30 days.</p>
-  <div class="tiles" id="tiles"><div class="card tile"><div class="n">&hellip;</div><div class="l">Loading</div></div></div>
-  <div class="card" style="margin-bottom:12px"><h2>Installs that reported each day</h2><div class="days" id="days"></div><div class="axis" id="axis"></div></div>
-  <div class="cols">
-    <div class="card"><h2>Versions</h2><div id="versions"></div></div>
-    <div class="card"><h2>Systems</h2><div id="systems"></div></div>
-    <div class="card"><h2>Kinds of games</h2><div id="kinds"></div></div>
-    <div class="card"><h2>Features in use</h2><div id="features"></div></div>
-  </div>
-  <p class="note">Each NetDisc360 that shares sends only these totals, once a day: how many games and consoles it has and of what kind, how much it has streamed and how fast at most, how many games it has started and the hours played, its version and system, and which of its features are on. Never game names, gamertags, console names, folders or addresses. You can turn it off any time in NetDisc360's Settings, and the install's numbers are removed from here. <a href="https://github.com/marcusisdahl/NetDisc360">NetDisc360 on GitHub</a></p>
+<body id="overview">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<path id="inst" d="M8 5H4a2 2 0 0 0-2 2v10h20V7a2 2 0 0 0-2-2h-4M8 21h8m-4-4v4M12 2v11m-4-4 4 4 4-4"/>
+<path id="games" d="M8 6h8q4-1 5 5l1 6q-1 5-6-1H8q-5 6-6 1l1-6q1-6 5-5m-2 5h4m-2-2v4m7-1h.1m2.6-2h.1"/>
+<path id="console" d="M5 2.5h10q-2 9.5 0 19H5q2-9.5 0-19ZM9 6v6m1 4a1 1 0 1 0 .1 0M19 6v12"/>
+<path id="data" d="M6 20V4L2 8m4-4 4 4m8-4v16l4-4m-4 4-4-4"/>
+<path id="playIcon" d="M6 4q0-2 2-1l13 8q1 1 0 2L8 21q-2 1-2-1Z"/>
+<path id="time" d="M12 2a10 10 0 1 1-.01 0M12 6v6l4 2"/>
+<path id="speed" d="M3 18a10 10 0 1 1 18 0zM12 15l5-6M6 11l1 1m5-6v1"/>
+<path id="pulse" d="M2 13h5l3-10 4 18 3-11 2 3h3"/>
+<path id="people" d="M9 3a4 4 0 1 1-.01 0M2 20q0-6 7-6t7 6m0-17q6 4 0 8m2 3q4 1 4 6"/>
+<path id="disc" d="M12 2a10 10 0 1 0 .01 0M12 9a3 3 0 1 0 .01 0M5 12a7 7 0 0 1 7-7"/>
+<path id="shield" d="M12 2q4 3 9 3v6q0 7-9 11-9-4-9-11V5q5 0 9-3m-4 10 3 3 5-6"/>
+</defs></svg>
+<header><div class="wrap flex">
+<a class="brand" href="#overview" aria-label="NetDisc360 overview">
+<svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" fill="#142238" stroke="#344964" rx="9"/><g fill="none" stroke="#73b8ff" stroke-width="2"><circle cx="22" cy="20" r="11.5"/><circle cx="22" cy="20" r="2.5"/><path stroke-linecap="round" stroke="#3ed9bc" d="M22 12.5a7.5 7.5 0 0 1 6.5 11.25M22 27.5a7.5 7.5 0 0 1-6.5-11.25M4 18h3m-2 4h2"/></g></svg>
+<span><b>Net</b>Disc360</span></a>
+<nav aria-label="On this page"><a href="#overview" aria-current="location">Overview</a><a href="#activity">Activity</a><a href="#breakdown">Breakdown</a><a href="#features">Features</a><a href="#privacy">Privacy</a></nav>
+<div class="actions">
+<a class="flex" href="https://github.com/marcusisdahl/NetDisc360" aria-label="GitHub" id="repo">
+<svg class="i" viewBox="0 0 24 24" aria-hidden="true" style="fill:currentColor;stroke:none"><path d="M12 .8a11.4 11.4 0 0 0-3.6 22.2c.6.1.8-.3.8-.6v-2.3c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1-.8.1-.7.1-.7 1.1.1 1.8 1.2 1.8 1.2 1.1 1.9 2.9 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.3-3.2-.1-.3-.6-1.6.1-3.2 0 0 1-.3 3.3 1.2a11 11 0 0 1 5.9 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.6.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.5-2.7 5.5-5.4 5.8.5.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.4 11.4 0 0 0 12 .8"/></svg><span>GitHub</span></a>
+<button class="btn" id="exit" hidden>Exit sample</button>
+<button class="btn" id="theme" aria-label="Switch theme"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="moon" d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/><path class="sun" d="M12 7a5 5 0 1 0 .01 0M12 2v1m0 18v1M2 12h1m18 0h1M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg></button>
+</div></div></header>
+<main class="wrap">
+<div class="hero">
+<svg class="art" viewBox="0 0 580 210" aria-hidden="true">
+<defs>
+ <linearGradient id="trail"><stop stop-color="#73b8ff" stop-opacity="0"/><stop offset=".55" stop-color="#73b8ff"/><stop offset="1" stop-color="#3ed9bc"/></linearGradient>
+ <linearGradient id="white" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset=".55" stop-color="#deeaf2"/><stop offset="1" stop-color="#93b1c7"/></linearGradient>
+ <linearGradient id="chrome" x2="1" y2="0"><stop stop-color="#6a818e"/><stop offset=".4" stop-color="#f5fbfc"/><stop offset=".7" stop-color="#abbfce"/><stop offset="1" stop-color="#697d89"/></linearGradient>
+ <linearGradient id="side" x2="1" y2=".3"><stop stop-color="#7e94ab"/><stop offset="1" stop-color="#c2d7e4"/></linearGradient>
+ <pattern id="dots" width="15" height="15" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".9" fill="#9cf6e8"/></pattern>
+ <pattern id="vents" width="3" height="3" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#394f65"/></pattern>
+ <path id="line" d="M0 140C136 141 202 27 328 89S487 172 620 56"/>
+ <g id="stick"><circle r="14" fill="#b2c3d1" stroke="#faffff"/><circle r="12" fill="#263b4a"/><circle cy="-2" r="10" fill="#55697a" stroke="#0f1f2b"/><circle cy="-3" r="8" fill="#415363" stroke="#718797"/></g>
+</defs>
+<path fill="url(#dots)" opacity=".18" d="M160 0H580V210H160z"/>
+<g stroke="url(#trail)" fill="none">
+ <g opacity=".33"><use href="#line" y="-37"/><use href="#line" y="-30"/><use href="#line" y="-23"/><use href="#line" y="-16"/><use href="#line" y="-9"/><use href="#line" y="13"/><use href="#line" y="20"/><use href="#line" y="27"/></g>
+ <use href="#line" stroke-width="2"/>
+ <path d="M0 47Q117 142 224 128T581 39M0 57Q117 152 224 138T581 49M0 67Q117 162 224 148T581 59" opacity=".5"/>
+ <path d="M65 197C283 192 337 3 580 22" stroke-width="1.5"/>
+ <ellipse cx="399" cy="180" rx="178" ry="23" opacity=".6"/>
+ <ellipse cx="399" cy="180" rx="205" ry="31" opacity=".3"/>
+</g>
+<g fill="#80ffdf"><circle cx="181" cy="90" r="3"/><circle cx="498" cy="28" r="3"/><circle cx="551" cy="111" r="2"/><circle cx="239" cy="61" r="2.5"/></g>
+<ellipse cx="396" cy="180" rx="142" ry="13" fill="#06152c" opacity=".48"/>
+<g stroke="#233849" stroke-width="1.1" stroke-linejoin="round">
+ <path d="M293 36L377 14L426 20V155L342 188L293 179Q304 107 293 36" fill="url(#side)"/>
+ <path d="M293 36L377 14L426 20L342 42Z" fill="#dbe8ef"/>
+ <path d="M305 35L377 17L413 21L343 38Z" fill="url(#vents)" stroke="none"/>
+ <path d="M293 36L342 42Q331 114 342 188L293 179Q304 107 293 36Z" fill="url(#white)"/>
+ <path d="M344 44L423 23" stroke="white" opacity=".7"/>
+ <path d="M345 48L424 26M345 52L424 30" stroke="#4a627a" opacity=".7"/>
+ <path d="M348 55L419 34V69L346 92Z" fill="url(#vents)" stroke="none" opacity=".65"/>
+</g>
+<g transform="translate(301 44) skewY(8)">
+ <rect x="1" y="1" width="14" height="83" rx="2" fill="url(#chrome)" stroke="#496375"/>
+ <path d="M4 5V79" stroke="#fff"/>
+ <path d="M8 88l4 4H4z" fill="#667b87"/>
+ <path d="M21 17h11m-11 6h11" stroke="#637a87" stroke-width="3"/>
+ <circle cx="20" cy="107" r="12" fill="url(#chrome)" stroke="#6e929d"/>
+ <circle cx="20" cy="107" r="9" stroke="#50953c" stroke-width="3" fill="#d4e3e5"/>
+ <circle cx="20" cy="107" r="9" stroke="#97ff40" stroke-width="2" stroke-dasharray="12.5 1.64"/>
+ <path d="M18 104a4 4 0 1 0 4 0m-2-2v5" stroke="#488b34" stroke-width="1.5" fill="none"/>
+ <rect x="8" y="124" width="24" height="7" rx="2" fill="none" stroke="#839aaa"/>
+</g>
+<g transform="translate(367 93) rotate(7 70 55)">
+ <path d="M21 15L25 5Q40-1 54 4L58 12H90L95 4Q112-1 124 6L128 16" fill="#718795" stroke="#2a4457"/>
+ <defs><path id="pad" d="M15 27Q21 3 45 7L57 11H91L105 6Q126 4 134 24C144 50 158 89 142 96Q130 103 109 72Q102 65 93 67H53Q42 67 35 79C14 110-3 99 2 71Q7 43 15 27"/></defs>
+ <use href="#pad" fill="#547389" stroke="#294058" stroke-width="2"/>
+ <use href="#pad" y="-5" style="fill:url(#white);stroke:#cae1e8;stroke-width:1"/>
+ <path d="M19 22Q29-1 55 10M94 9Q119-3 129 18" fill="none" stroke="white" stroke-width="2"/>
+ <use href="#stick" x="33" y="27"/><use href="#stick" x="91" y="50"/>
+ <circle cx="54" cy="48" r="13" fill="#9fb4c1" stroke="white"/>
+ <path d="M50 37h8v7h7v8h-7v7h-8v-7h-7v-8h7z" fill="#465b6a" stroke="#233748"/>
+ <circle cx="73" cy="21" r="10" fill="url(#chrome)" stroke="#76949b"/>
+ <path d="M68 16L78 26M68 26L78 16" stroke="#569835" stroke-width="2.8"/>
+ <path d="M53 24h4m32 0h4" stroke="#677e8e" stroke-width="4" stroke-linecap="round"/>
+ <g stroke="#435868" stroke-width="1.6">
+ <circle cx="113" cy="15" r="5.8" fill="#ffcd3a"/><circle cx="101" cy="27" r="5.8" fill="#52adff"/>
+ <circle cx="125" cy="27" r="5.8" fill="#ff6752"/><circle cx="113" cy="39" r="5.8" fill="#91d94d"/>
+ </g>
+ <path d="M111 12h3m9 12h3m-27 0h3m9 12h3" stroke="#fff" stroke-linecap="round" opacity=".8"/>
+</g>
+</svg>
+<h1>NetDisc360 statistics</h1>
+<p>Totals from everyone who chose to share, over the last <span id="days">30</span> days</p>
+<div class="flex meta">
+<span id="updated" role="status">Loading statistics…</span>
+<button id="refresh" class="btn" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 9a8.5 8.5 0 1 0 0 6M20 3v6h-6"/></svg>Refresh</button>
+</div></div>
+<noscript>Turn on JavaScript to see the statistics.</noscript>
+<div id="error" class="card" role="alert" hidden>We couldn’t load the statistics. Please try again in a moment.<button id="retry" class="btn">Try again</button></div>
+<div id="stats" hidden>
+<section class="tiles" id="totals" aria-label="Community totals"></section>
+<div class="charts" id="activity">
+<section class="card">
+ <div class="row"><h2><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><use href="#pulse"/></svg>Daily reports<span class="wide" style="font-size:13px;font-weight:400;letter-spacing:0;color:var(--sub)">Installs per day</span></h2>
+ <div class="range" aria-label="Chart period" role="group"><button data-days="7" aria-pressed="false">7 days</button><button data-days="30" aria-pressed="true">30 days</button></div></div>
+ <div id="plot">
+  <div id="graph" role="group" aria-label="Daily reports in UTC. Use left and right arrows to select a day."></div>
+  <div id="waiting" hidden><b>Waiting for the first report</b><br>Turn on sharing in Settings → Statistics.<button id="preview" class="btn">Preview sample data →</button></div>
+  <div id="tip" hidden></div>
+ </div>
+ <p id="peak"></p>
+</section>
+<section id="active" class="card">
+ <div class="row"><h2 id="activeTitle"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><use href="#people"/></svg>Active installs</h2>
+ <div class="range" aria-label="Active install period" role="group"><button data-days="7" aria-pressed="true">7 days</button><button data-days="30" aria-pressed="false">30 days</button></div></div>
+ <div class="share flex" aria-live="polite"><div id="donut"><b id="percent"></b></div><div><div id="ratio"></div><p id="shareText"></p></div></div>
+ <p class="note" id="method"></p>
+</section>
+</div>
+<section class="tiles" id="play" aria-label="Play totals"></section>
+<p class="note">Play and streaming totals include each reporting install’s full history.</p>
+<h2 id="breakdown" class="section">Libraries and setups</h2>
+<div class="grid" id="lists"></div>
+<section class="bars" id="features"><h2 class="section">Features in use</h2><div class="card"><p class="note" id="outOf"></p><div id="featureRows"></div></div></section>
+</div>
 </main>
+<footer class="wrap">
+<section id="privacy" class="card">
+<h2><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><use href="#shield"/></svg>What stays private</h2>
+<p>Each NetDisc360 that shares sends only these totals and settings once a day, with a random ID to avoid double counting. It never sends game names, gamertags, console names, folders or addresses. The Worker doesn’t keep the sender’s address.</p>
+<p>Turn sharing off any time in <strong>Settings → Statistics</strong> in NetDisc360 and that install’s numbers are removed.</p>
+<p>See <a href="https://github.com/marcusisdahl/NetDisc360/blob/dev/stats/README.md">exactly what is sent</a> or read the <a href="https://github.com/marcusisdahl/NetDisc360/blob/37f9592fd2d5268d28fd130a4b5fbaf4c30ec3e8/stats/README.md">report format</a>.</p>
+</section>
+<div class="row"><span>NetDisc360 is open source under GPL-3.0</span><a href="https://github.com/marcusisdahl/NetDisc360">NetDisc360 on GitHub ↗</a></div>
+</footer>
 <script>
-const Systems = { 'windows-11': 'Windows 11', 'windows-10': 'Windows 10', windows: 'Windows (older)', docker: 'Docker', linux: 'Linux', macos: 'macOS', other: 'Other' };
-const Kinds = { iso: 'ISO', extracted: 'Extracted', god: 'Games on Demand', compressed: 'Compressed', xbox1: 'Original Xbox' };
-const Features = { tray: 'Runs in the tray', password: 'Dashboard password', otherDevices: 'Open to other devices', sync: 'Sync between computers', saveBackups: 'Save backups',
-  savesFollow: 'Saves follow the profile', tuAuto: 'Title updates by themselves', updateCheck: 'Looks for updates', updateAuto: 'Installs updates by itself',
-  auroraScripts: 'Aurora scripts', tidyAurora: 'Tidies Aurora\u2019s list', autoOff: 'Turns consoles off', showName: 'Shows console names', skipInstalled: 'Leaves out installed games', wake: 'Wake the PC' };
-const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
-const num = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
-const size = gb => gb >= 1000 ? num(gb / 1000) + ' TB' : num(gb) + ' GB';
-function bars(box, list, label) {
-  box.replaceChildren();
-  const most = Math.max(1, ...list.map(x => x.count));
-  if (!list.length) box.append(el('p', null, 'Nothing yet.'));
-  for (const x of list) {
-    const row = el('div', 'bar'), fill = el('i');
-    fill.style.width = (x.count / most * 100) + '%';
-    const track = el('div'); track.append(fill);
-    row.append(el('span', null, label(x.name)), track, el('span', null, num(x.count)));
-    box.append(row);
-  }
+'use strict';
+const $=id=>document.getElementById(id);
+const labels={
+ systems:{'windows-11':'Windows 11','windows-10':'Windows 10',windows:'Windows (older)',docker:'Docker',linux:'Linux',macos:'macOS',other:'Other'},
+ kinds:{iso:'ISO',extracted:'Extracted',god:'Games on Demand',compressed:'Compressed',xbox1:'Original Xbox'},
+ tileModes:{folder:'Folders',god:'Games on Demand',none:'Not added'},
+ features:{tray:'Runs in the tray',password:'Dashboard password',otherDevices:'Open to other devices',sync:'Sync between computers',saveBackups:'Save backups',
+ savesFollow:'Saves follow the profile',tuAuto:'Title updates by themselves',updateCheck:'Looks for updates',updateAuto:'Installs updates by itself',
+ auroraScripts:'Aurora scripts',tidyAurora:"Tidies Aurora's list",autoOff:'Turns consoles off',showName:'Shows console names',skipInstalled:'Leaves out installed games',wake:'Wake the PC'}
+};
+const n=v=>Number.isFinite(v)&&v>0?v:0;
+const num=v=>n(v).toLocaleString(undefined,{maximumFractionDigits:1});
+const pct=(v,total)=>total?n(v/total).toLocaleString(undefined,{style:'percent',maximumFractionDigits:1}):'0%';
+const list=v=>Array.isArray(v)?v:[];
+function el(tag,cls,txt){
+ const e=document.createElement(tag);
+ if(cls)e.className=cls;
+ if(txt!==undefined)e.textContent=txt;
+ return e;
 }
-fetch('/v1/summary').then(r => r.json()).then(s => {
-  const tiles = document.getElementById('tiles');
-  tiles.replaceChildren();
-  for (const [n, l] of [[num(s.installs), 'NetDisc360 installs'], [num(s.games), 'games in their libraries'], [num(s.consoles), 'consoles'],
-                        [size(s.streamedGB), 'streamed to consoles'], [num(s.gameStarts), 'games started'], [num(s.hoursPlayed || 0), 'hours played'],
-                        [num(s.peakMBps || 0) + ' MB/s', 'top speed']]) {
-    const t = el('div', 'card tile'); t.append(el('div', 'n', n), el('div', 'l', l)); tiles.append(t);
-  }
-  const days = document.getElementById('days'), most = Math.max(1, ...s.daily.map(d => d.installs));
-  for (const d of s.daily) { const b = el('i'); b.style.height = (d.installs / most * 100) + '%'; b.title = d.day + ': ' + d.installs; days.append(b); }
-  const axis = document.getElementById('axis');
-  axis.append(el('span', null, s.daily[0].day), el('span', null, 'today'));
-  bars(document.getElementById('versions'), s.versions, v => 'v' + v);
-  bars(document.getElementById('systems'), s.systems, o => Systems[o] || o);
-  bars(document.getElementById('kinds'), Object.entries(s.kinds || {}).filter(([, n]) => n).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count), k => Kinds[k] || k);
-  bars(document.getElementById('features'), s.features || [], f => Features[f] || f);
-}).catch(() => {
-  document.getElementById('tiles').replaceChildren(el('p', 'error', 'The statistics couldn\u2019t be loaded. Try again in a minute.'));
-});
+function icon(id){
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','i');svg.setAttribute('aria-hidden','true');
+ const use=document.createElementNS(svg.namespaceURI,'use');
+ use.setAttribute('href','#'+id);svg.append(use);return svg;
+}
+function tiles(id,entries){
+ $(id).replaceChildren(...entries.map(([symbol,label,value,unit])=>{
+  const t=el('div','card tile'),title=el('div','label'),badge=el('span','badge'),v=el('strong','',num(value));
+  if(unit)v.append(el('small','',' '+unit));
+  badge.append(icon(symbol));title.append(badge,label);t.append(title,v);return t;
+ }));
+}
+function bars(box,key,rows,total){
+ box.replaceChildren();
+ if(!rows.length){box.append(el('p','empty','Nothing yet'));return}
+ const ul=el('ul'),map=labels[key]||{};
+ for(const item of rows){
+  const name=String(item?.name??''),count=n(item?.count);
+  const li=el('li'),row=el('div','row'),track=el('div','track'),fill=el('div');
+  const value=el('b','',num(count));
+  value.append(el('em','',pct(count,total)));
+  row.append(el('span','',Object.hasOwn(map,name)?map[name]:name),value);
+  fill.style.width=(total?Math.min(100,count/total*100):0)+'%';
+  track.append(fill);li.append(row,track);ul.append(li);
+ }
+ box.append(ul);
+}
+function breakdown(s,total){
+ $('lists').replaceChildren();
+ const kinds=Object.entries(s.kinds||{}).map(([name,count])=>({name,count:n(count)})).sort((a,b)=>b.count-a.count);
+ for(const [key,title,symbol] of [['kinds','Kinds of games','disc'],['tileModes','How consoles get the games','console'],['systems','Systems','inst'],['versions','Versions','data']]){
+  const card=el('section','card bars'),h=el('h3'),box=el('div');
+  h.append(icon(symbol),title);card.append(h,box);$('lists').append(card);
+  const rows=key==='kinds'?kinds:list(s[key]);
+  const base=key==='kinds'?n(s.games):total;
+  bars(box,key,key==='kinds'&&!base&&!rows.some(r=>r.count)?[]:rows,base);
+ }
+ $('outOf').textContent='Installs with each feature on, out of '+num(total)+' reporting.';
+ bars($('featureRows'),'features',list(s.features),total);
+}
+let live,data,demo=false,chartDays=30,playDays=7;
+function activity(){
+ const week=playDays===7,all=n(week?data.reporting7:data.installs),count=n(week?data.active7:data.active30);
+ $('percent').textContent=pct(count,all);
+ $('donut').style.setProperty('--pct',(all?Math.min(100,count/all*100):0)+'%');
+ $('ratio').textContent=all?num(count)+' of '+num(all):'0 active';
+ $('shareText').textContent=all?'reporting installs started a game in the last '+playDays+' days':'No reports in the last '+playDays+' days';
+ $('method').textContent='We count an install once if it launched a game between two reports in this period. We need both reports to confirm play.';
+}
+function date(d,long=false){
+ const dt=new Date(d?.day+'T00:00:00Z');
+ return isNaN(dt)?'Unknown date':dt.toLocaleDateString(undefined,{timeZone:'UTC',month:long?'long':'short',day:'numeric',year:long?'numeric':undefined});
+}
+function chart(){
+ const g=$('graph'),tip=$('tip'),rows=list(data.daily).slice(-chartDays),len=rows.length;
+ const vals=rows.map(d=>n(d?.installs)),high=Math.max(0,...vals);
+ g.replaceChildren();tip.hidden=true;g.style.left='0';
+ const empty=!high&&!n(data.installs)&&!demo;
+ $('waiting').hidden=!empty;
+ $('peak').textContent=len?'Days are shown in UTC.':'Nothing yet';
+ if(!len)return;
+ const scale=Math.max(1,10**Math.floor(Math.log10(high/4||1))/2);
+ const step=Math.max(1,Math.ceil(high/4/scale)*scale),max=step*4;
+ g.style.left=(num(max).length*8+12)+'px';
+ for(let j=0;j<=4;j++){
+  const tick=el('div','tick');
+  tick.style.bottom=j*25+'%';tick.append(el('span','',num(j*step)));
+  tick.setAttribute('aria-hidden','true');g.append(tick);
+ }
+ const size=Math.min(innerWidth<520?3:innerWidth<1040?5:6,len);
+ for(let i=0;i<size;i++){
+  const k=Math.round(i*(len-1)/Math.max(1,size-1)),x=el('span','x',date(rows[k]));
+  x.style.left=(k+.5)/len*100+'%';
+  if(i===0)x.style.transform='none';
+  else if(i===size-1)x.style.transform='translateX(-100%)';
+  x.setAttribute('aria-hidden','true');g.append(x);
+ }
+ if(high){
+  const peak=date(rows[vals.lastIndexOf(high)]);
+  $('peak').textContent='Peak of '+num(high)+' on '+peak+'  ·  Daily average '+num(vals.reduce((a,b)=>a+b,0)/len)+'  ·  UTC';
+ }
+ const points=vals.map((v,i)=>[(i+.5)*1000/len,100-100*v/max]);
+ // The area and line share a path. Only numeric coordinates enter the SVG.
+ const path='M'+points.join(' L');
+ g.insertAdjacentHTML('beforeend','<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="wash" x2="0" y2="1"><stop stop-color="var(--sea)" stop-opacity=".32"/><stop offset="1" stop-color="var(--sea)" stop-opacity=".03"/></linearGradient><linearGradient id="ink" gradientUnits="userSpaceOnUse" x2="1000"><stop stop-color="var(--sky)"/><stop offset="1" stop-color="var(--sea)"/></linearGradient></defs><path fill="url(#wash)" d="'+path+' V100 H'+points[0][0]+' Z"/><path d="'+path+'" stroke="url(#ink)" stroke-width="2.6" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/></svg>');
+ const buttons=[];
+ function clear(){tip.hidden=true;g.querySelector('.chosen')?.classList.remove('chosen')}
+ function show(i){
+  clear();const b=buttons[i];b.classList.add('chosen');
+  tip.textContent=b.getAttribute('aria-label');tip.hidden=false;
+  const half=tip.offsetWidth/2,w=$('plot').clientWidth;
+  tip.style.left=Math.min(w-half,Math.max(half,g.offsetLeft+b.offsetLeft+b.offsetWidth/2))+'px';
+  tip.style.top=(points[i][1]*g.offsetHeight/100-12)+'px';
+ }
+ rows.forEach((d,i)=>{
+  const b=el('button');
+  b.setAttribute('aria-label',date(d,true)+' · '+num(vals[i])+(vals[i]===1?' install':' installs'));
+  b.style.setProperty('--y',points[i][1]+'%');
+  b.tabIndex=i===len-1?0:-1;
+  b.onfocus=b.onclick=()=>{buttons.forEach(t=>t.tabIndex=-1);b.tabIndex=0;show(i)};
+  b.onpointerenter=e=>{if(e.pointerType==='mouse')show(i)};
+  b.onblur=clear;
+  b.onkeydown=e=>{
+   const to={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:len-1}[e.key];
+   if(e.key==='Escape')clear();
+   if(Number.isInteger(to)){e.preventDefault();buttons[Math.max(0,Math.min(len-1,to))].focus()}
+  };
+  g.append(b);buttons.push(b);
+ });
+ g.onpointerleave=e=>{if(e.pointerType==='mouse'){const i=buttons.indexOf(document.activeElement);if(i>=0)show(i);else clear()}};
+}
+function ago(ms){
+ if(!n(ms)||isNaN(new Date(ms)))return 'Update time unavailable';
+ const delta=Math.max(0,Date.now()-ms);
+ for(const [value,unit] of [[86400000,'day'],[3600000,'hour'],[60000,'minute']]){
+  if(delta>=value){const v=Math.floor(delta/value);return 'Updated '+num(v)+' '+unit+(v===1?'':'s')+' ago'}
+ }
+ return 'Updated just now';
+}
+function render(s){
+ data=s;
+ const total=n(s.installs),gb=n(s.streamedGB);
+ $('days').textContent=num(n(s.days)||30);
+ $('updated').textContent=demo?'Sample data · Preview only':ago(s.updated);
+ $('refresh').hidden=demo;$('exit').hidden=!demo;$('repo').hidden=demo;
+ $('stats').hidden=false;
+ tiles('totals',[['inst','Reporting installs',total],['games','Games in libraries',s.games],['console','Consoles',s.consoles],['data','Data streamed',gb>=1000?gb/1000:gb,gb>=1000?'TB':'GB']]);
+ tiles('play',[['playIcon','Games started',s.gameStarts],['time','Hours played',s.hoursPlayed],['speed','Top speed',s.peakMBps,'MB/s']]);
+ $('active').hidden=s.active30==null&&s.active7==null;
+ $('activity').style.gridTemplateColumns=$('active').hidden?'1fr':'';
+ activity();chart();breakdown(s,total);
+ const play=$('play').children;
+ if(s.starts7!=null)play[0].append(el('p','note',num(s.starts7)+' confirmed in the last 7 days'));
+ play[1].append(el('p','note',total?num(n(s.hoursPlayed)/total)+' hours per reporting install':'Across all games'));
+ play[2].append(el('p','note','Fastest single install'));
+}
+for(const b of document.querySelectorAll('[data-days]')){
+ b.onclick=()=>{
+  for(const t of b.parentElement.children)t.setAttribute('aria-pressed',t===b);
+  if(b.closest('#active')){playDays=+b.dataset.days;activity()}
+  else{chartDays=+b.dataset.days;chart()}
+ };
+}
+const phone=matchMedia('(max-width:519px)'),tablet=matchMedia('(max-width:1039px)');
+phone.onchange=tablet.onchange=()=>{if(data)chart()};
+$('theme').onclick=()=>{
+ choice=root.dataset.theme==='dark'?'light':'dark';theme();
+ try{localStorage.setItem('nd-theme',choice)}catch{}
+};
+const links=document.querySelectorAll('nav a');
+function locate(){
+ let here=links[0];
+ for(const link of links)if($(link.hash.slice(1)).getBoundingClientRect().top<=100)here=link;
+ if(scrollY+innerHeight>=document.documentElement.scrollHeight-2)here=links[links.length-1];
+ for(const link of links)if(link===here)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current');
+}
+addEventListener('scroll',locate,{passive:true});
+$('preview').onclick=()=>{
+ $('error').hidden=true;
+ const rows=o=>Object.entries(o).map(([name,count])=>({name,count}));
+ demo=true;
+ render({installs:412,games:98231,consoles:905,streamedGB:184213.4,gameStarts:51234,hoursPlayed:40211,peakMBps:48.2,
+  active7:218,reporting7:318,active30:331,starts7:1204,
+  kinds:{iso:80123,extracted:9012,god:6011,compressed:1950,xbox1:1135},
+  versions:rows({'1.2.0':300,'1.1.0':112}),systems:rows({'windows-11':220,docker:120,linux:52,macos:20}),
+  tileModes:rows({folder:390,god:22}),features:rows({saveBackups:380,tray:300,updateCheck:259,sync:220,wake:175,autoOff:84}),
+  daily:[107,129,118,149,132,172,189,145,139,154,185,174,211,230,180,166,194,216,210,259,249,213,199,235,218,247,270,293,272,287].map((installs,i)=>({day:new Date(Date.now()-(29-i)*86400000).toISOString().slice(0,10),installs}))
+ });
+ $('exit').focus({preventScroll:true});scrollTo(0,0);
+};
+$('exit').onclick=()=>{demo=false;render(live);$('refresh').focus({preventScroll:true});scrollTo(0,0)};
+async function load(){
+ $('refresh').disabled=$('retry').disabled=$('preview').disabled=true;
+ $('updated').textContent='Loading statistics…';
+ const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),15000);
+ try{
+  const response=await fetch('/v1/summary',{signal:abort.signal,credentials:'omit',mode:'same-origin'});
+  if(!response.ok)throw Error();
+  const s=await response.json();
+  if(!s||s.ok===false||typeof s!=='object'||Array.isArray(s))throw Error();
+  render(s);live=s;$('error').hidden=true;
+ }catch{
+  $('error').hidden=false;$('refresh').hidden=true;
+  $('updated').textContent=live?'Refresh failed · '+ago(live.updated):'Statistics unavailable';
+ }finally{
+  clearTimeout(timer);$('refresh').disabled=$('retry').disabled=$('preview').disabled=false;
+ }
+}
+$('refresh').onclick=$('retry').onclick=load;
+load();
 </script>
 </body>
 </html>

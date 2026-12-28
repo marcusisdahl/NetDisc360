@@ -18,8 +18,8 @@
 // they say no; it only keeps one install from counting twice.
 //
 // Everything is in one Durable Object (TALLY), in its own storage:
-//   i:<install>   the newest report {day, version, os, games, consoles, streamedGB, gameStarts, at}
-//   d:<day>       how many installs reported that day
+//   i:<install>   newest report and bounded counters derived from it
+//   d:<day>       legacy daily counts (no new writes)
 //   n:<day>       how many new installs that day (capped, so a flood of
 //                 made-up ids can't swamp the totals)
 
@@ -33,6 +33,29 @@ const INSTALL = /^[0-9a-f]{32}$/;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/;
 const BODY_MOST = 2048;
 const ACTIVE_DAYS = 30;   // An install counts in the totals this long after its last report.
+const DAY = 86400000;
+const dayNumber = ms => Math.floor(ms / DAY);
+const reportMask = (1 << ACTIVE_DAYS) - 1;
+
+// The first report is a baseline. Only count a gain if BOTH readings
+// fall inside the window. A PC coming back after months offline should
+// never add its whole backlog to this week. No session times are known.
+function activity(was, now, starts) {
+  const today = dayNumber(now);
+  const previous = was ? dayNumber(was.at) : -Infinity;
+  const gap = today - previous;
+  const reports = gap >= ACTIVE_DAYS ? 0 : ((was.reports || 0) << gap) & reportMask;
+  const gain = gap < ACTIVE_DAYS ? Math.max(0, starts - was.gameStarts) : 0;
+  const after = gain ? previous : was?.after;
+  const week = {};
+  for (const [day, count] of Object.entries(was?.week || {})) {
+    if (+day > today - 7) week[day] = count;
+  }
+  if (gain && gap < 7) week[previous] = (week[previous] || 0) + gain;
+  // Old d: totals already include a same-day report made before this update.
+  return { reports: reports | (gap === 0 && was?.reports == null ? 0 : 1),
+    after: after > today - ACTIVE_DAYS ? after : null, week };
+}
 const FORGET_DAYS = 180;  // And is forgotten this long after it.
 const NEW_PER_DAY = 2000;
 const REPORT_EVERY_MS = 12 * 3600 * 1000;  // A second report from the same install sooner is taken as nothing new.
@@ -137,8 +160,7 @@ export class Tally {
     const key = "i:" + install;
     const was = await this.storage.get(key);
     if (was && now - was.at < REPORT_EVERY_MS) return done();
-    const changes = { [key]: { ...report, day, at: now } };
-    if (!was || was.day !== day) changes["d:" + day] = ((await this.storage.get("d:" + day)) || 0) + 1;
+    const changes = { [key]: { ...report, day, at: now, ...activity(was, now, report.gameStarts) } };
     if (!was) {
       const fresh = (await this.storage.get("n:" + day)) || 0;
       if (fresh >= NEW_PER_DAY) return refuse(429, "Too many new installs today; try again tomorrow.");
@@ -175,12 +197,27 @@ export class Tally {
 
   async work(now) {
     const since = dayOf(now - (ACTIVE_DAYS - 1) * 86400000);
+    const today = dayNumber(now);
+    const reports = Array(ACTIVE_DAYS).fill(0);
     const out = { ok: true, updated: now, days: ACTIVE_DAYS, installs: 0, games: 0, consoles: 0, streamedGB: 0, gameStarts: 0, hoursPlayed: 0,
+      reporting7: 0, active7: 0, active30: 0, starts7: 0,
       peakMBps: 0, kinds: Object.fromEntries(KINDS.map((k) => [k, 0])), versions: [], systems: [], tileModes: [], features: [], daily: [] };
     const versions = new Map(), systems = new Map(), modes = new Map(), features = new Map();
     for (const r of (await this.storage.list({ prefix: "i:" })).values()) {
       if (r.day < since) continue;
       out.installs++;
+      const age = today - dayNumber(r.at);
+      if (age < 7) out.reporting7++;
+      if (r.after != null && r.after > today - ACTIVE_DAYS) out.active30++;
+      if (r.after != null && r.after > today - 7) out.active7++;
+      for (const [day, count] of Object.entries(r.week || {})) {
+        if (+day > today - 7) out.starts7 += count;
+      }
+      // One bit per UTC reporting day. Deleting the single install key
+      // now removes its contributions from the chart as well as the cards.
+      for (let i = age, bits = r.reports; bits && i < ACTIVE_DAYS; i++, bits >>>= 1) {
+        reports[i] += bits & 1;
+      }
       out.games += r.games; out.consoles += r.consoles; out.streamedGB += r.streamedGB; out.gameStarts += r.gameStarts;
       versions.set(r.version, (versions.get(r.version) || 0) + 1);
       systems.set(r.os, (systems.get(r.os) || 0) + 1);
@@ -199,7 +236,7 @@ export class Tally {
     const counts = await this.storage.list({ prefix: "d:" });
     for (let i = ACTIVE_DAYS - 1; i >= 0; i--) {
       const day = dayOf(now - i * 86400000);
-      out.daily.push({ day, installs: counts.get("d:" + day) || 0 });
+      out.daily.push({ day, installs: reports[i] + (counts.get("d:" + day) || 0) });
     }
     return out;
   }
