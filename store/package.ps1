@@ -40,5 +40,5 @@ try {
     $sizeText = if ($size -ge 1MB) { ($size / 1MB).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) + 'MB' } else { [string][math]::Ceiling($size / 1KB) + 'KB' }
     (Get-Content -Raw store\consolemods.ini).Replace('@VERSION@', $version).Replace('@SIZE@', $sizeText) | Set-Content -NoNewline -Encoding ascii "$out\$name.ini"
     Write-Host "Made build\$name.7z ($sizeText) and build\$name.ini."
-    Write-Host "Attach NetDisc360.exe, the 7z and NetDisc360.xex to the GitHub release v$version. The ini's dataurl points at the 7z there."
+    Write-Host "Attach NetDisc360.exe and the 7z to the GitHub release v$version. The ini's dataurl points at the 7z there."
 } finally { Pop-Location }

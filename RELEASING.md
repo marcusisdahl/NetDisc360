@@ -16,10 +16,9 @@ The Xbox launchers can only be built on the PC with the Xbox 360 SDK, so CI can'
 4. On GitHub, draft a new release with a tag like `v1.0.0`, and attach these files from `build\` **before publishing**:
    - `NetDisc360.exe` (exactly this name: the in-app update looks for it)
    - `NetDisc360-<version>.7z`, the console download (from `.\store\package.ps1`): `NetDisc360.xex`, the example `NetDisc360.ini` (`server=192.168.1.1`), `readme.txt` and the license. The Homebrew Store uses the same file.
-   - `NetDisc360.xex` on its own too (the console plugin; `NetIsoTiles.xex` up to 1.0): the dashboard's console check finds the plugin's version by matching its SHA-256 with this file.
    - `NetDisc360.exe.sig`, once `NETDISC_UPDATE_KEY` is set in `server/version.h`: `python tools\sign_release.py sign <your key.pem> build\NetDisc360.exe` makes it. Builds with a key install an update only when its signature matches, so a release without it can't be installed from the app. To start signing: `python tools\sign_release.py new-key <somewhere safe, outside the repo>\netdisc-update.pem`, put the printed key in `version.h`, and release; from that version on, sign every release.
 
-   Nothing else: `NetISO Sync` isn't a release file any more (it is for other NetISO servers, see `docs/how-it-works.md`). GitHub shows each file's SHA-256 on the release page, so no checksum file is needed.
+   Nothing else: `NetDisc360.xex` is only in the 7z (the dashboard knows the plugin's version by comparing it with the one `NetDisc360.exe` carries), and `NetISO Sync` isn't a release file any more (it is for other NetISO servers, see `docs/how-it-works.md`). GitHub shows each file's SHA-256 on the release page, so no checksum file is needed.
 
 Start the release notes with the downloads, so nobody has to guess which file is theirs:
 
@@ -30,7 +29,6 @@ Start the release notes with the downloads, so nobody has to guess which file is
 |---|---|
 | `NetDisc360.exe` | The server for your Windows PC. Linux or a NAS: the Docker image `ghcr.io/marcusisdahl/netdisc360`. |
 | `NetDisc360-<version>.7z` | Everything for the console: `NetDisc360.xex`, `NetDisc360.ini`, a readme and the license. Unpack it onto your USB drive and set `server=` in `NetDisc360.ini` to your PC's address. |
-| `NetDisc360.xex` | Only the plugin, to update a console that is set up already. |
 ```
 
-Write the rest of the release notes for people updating: the dashboard shows them under **Settings > Updates** before they install. Say when `NetDisc360.xex` changed, since that one is copied to the console by hand. Mark a test version as a pre-release: only those who turn on **Include test versions** are offered it.
+Write the rest of the release notes for people updating: the dashboard shows them under **Settings > Updates** before they install. Say when `NetDisc360.xex` changed, since that one is copied to the console by hand (from the 7z, or with the dashboard's Health page). Mark a test version as a pre-release: only those who turn on **Include test versions** are offered it.

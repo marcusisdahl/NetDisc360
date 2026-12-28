@@ -7377,6 +7377,7 @@ std::string PluginServerOnConsole(FtpClient& ftp, const std::string& folder, std
 // but not now, no NetISO server answers there, and this computer reaches the
 // console from an address on the console's own network (not Docker's). The
 // plugins read the file as the console starts, so it needs a restart then.
+std::string BuiltInPluginSha();
 const double FollowQuietSeconds = 600;
 // server= in the example NetDisc360.ini released with the plugin
 // (store/NetDisc360.ini): a placeholder, not a server.
@@ -7566,7 +7567,11 @@ void CheckConsole(const web::Value& body, web::Reply& out) {
         bool found=!path.empty() && ftp.Retrieve(path.c_str(),data,16<<20);
         if(!found && !ftp.Missing()) ftp.Close();
         j.Set("found",found);
-        if(found) j.Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        if(found) j.Set("size",(long long)data.size()).Set("sha256",sha);
+        // NetDisc360.xex: whether it is the one this server carries (its
+        // version, since releases ship the plugin only inside a 7z now).
+        if(found && !strcmp(kind,"tiles")) j.Set("sameAsServer",sha==BuiltInPluginSha());
         // NetDisc360.xex's own drive: the server it connects to, found where
         // the plugin looks (plugin/main.cpp, PluginServer).
         if(found && !strcmp(kind,"tiles")) {
@@ -14509,6 +14514,11 @@ const char LinkOffDone[] = "link-off.txt";
 const double HealthRestartQuietSeconds = 45;  // Nothing goes to a console while Aurora starts (COD hung once).
 
 bool PluginFileGood() { return !PluginFile.empty() && health::XexBase(PluginFile.data(),PluginFile.size())==health::PluginBase; }
+// The SHA-256 of that NetDisc360.xex, empty if there's none.
+std::string BuiltInPluginSha() {
+    static std::string sha=PluginFile.empty() ? std::string() : web::Sha256Hex(std::string(PluginFile.begin(),PluginFile.end()));
+    return sha;
+}
 
 // A DashLaunch path for an FTP one: /Usb0/NetDisc360.xex is Usb:\NetDisc360.xex,
 // /Hdd1/Plugins/NetDisc360.xex Hdd:\Plugins\NetDisc360.xex (see FtpPath).

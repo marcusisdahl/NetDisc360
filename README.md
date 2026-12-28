@@ -112,7 +112,7 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 ## Install
 
-**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. 7-Zip also checks the 7z's contents as it unpacks. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you which release the `NetDisc360.xex` on your console comes from.
+**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. 7-Zip also checks the 7z's contents as it unpacks. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you whether the `NetDisc360.xex` on your console is the version that goes with your `NetDisc360.exe`.
 
 ### 1. Set up the console
 
