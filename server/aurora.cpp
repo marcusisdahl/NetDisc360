@@ -370,8 +370,8 @@ std::string PlainName(const std::string& text, size_t most) {
 }
 }
 
-bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& error) {
-    name.clear(); id.clear();
+bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& serial, std::string& error) {
+    name.clear(); id.clear(); serial.clear();
     char host[16]; AddressText(address,host,sizeof(host));
     std::string request=std::string("GET / HTTP/1.1\r\nHost: ")+host+":"+std::to_string(port)+"\r\nConnection: close\r\n\r\n";
     std::string response;
@@ -389,7 +389,10 @@ bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, st
     name=PlainName(XmlText(xml,"friendlyName"),ConsoleNameMost);
     id=Lower(PlainName(XmlText(xml,"UDN"),ConsoleNameMost));
     if(!id.compare(0,5,"uuid:")) id.erase(0,5);
-    if(name.empty()) { error="it has no name"; return false; }
+    serial=XmlText(xml,"serialNumber");
+    if(serial.size()!=12 || serial.find_first_not_of("0123456789")!=std::string::npos ||
+       serial.find_first_not_of(serial[0])==std::string::npos) serial.clear();
+    if(name.empty() && id.empty() && serial.empty()) { error="it has no name or id"; return false; }
     return true;
 }
 

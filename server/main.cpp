@@ -16,6 +16,7 @@
 #include "backup.h"
 #include "compress.h"
 #include "config.h"
+#include "console_identity.h"
 #include "discmap.h"
 #include "discs.h"
 #include "health.h"
@@ -739,7 +740,8 @@ struct Console {
     std::atomic<bool> recheck;
     // Its own name and fixed id (see ConsoleName in aurora.h; "" until read),
     // under ConsoleLock, and when NamesLoop last tried (Now() milliseconds).
-    std::string name, id;
+    std::string name;
+    consoleid::Identity identity;
     std::atomic<long long> nameAt;
     // This server's FTP sessions with it now (see Busy): Aurora is never
     // restarted while one is open (see SafeToRestart).
@@ -805,6 +807,10 @@ std::vector<Console*> Consoles;  // Never removed, so a Console* stays valid.
 double Peak;             // The most sent to all consoles together in a second, under ConsoleLock.
 long long RateSecond=-1; // The latest second counted, under ConsoleLock.
 
+// Keep what we learned even when media sharing is off after a restart.
+struct KnownConsole { std::string address; long long seen; std::string name; consoleid::Identity identity; };
+std::vector<KnownConsole> Known;  // Under SettingsLock.
+
 // The console at address, added the first time it shows up; NULL for this PC
 // (the push's own connections), unless it was given with --xbox (the tests).
 Console* ConsoleAt(DWORD address, bool* added=NULL) {
@@ -813,6 +819,13 @@ Console* ConsoleAt(DWORD address, bool* added=NULL) {
     std::lock_guard<std::mutex> hold(ConsoleLock);
     for(size_t i=0;i<Consoles.size();++i) if(Consoles[i]->address==address) return Consoles[i];
     Consoles.push_back(new Console(address));
+    {
+        std::lock_guard<std::mutex> settings(SettingsLock);
+        for(const auto& saved:Known) if(saved.address==Consoles.back()->text) {
+            Consoles.back()->identity=saved.identity;
+            break;
+        }
+    }
     if(added) *added=true;
     return Consoles.back();
 }
@@ -857,12 +870,6 @@ void FollowAllSoon();
 void SyncJson(::web::Json& j, const struct Options& o);
 void ConflictsJson(::web::Json& j);
 void RefreshWake(const Console& console, FtpClient& ftp, const Options& o);
-
-// A console that has used the server, kept in the settings file so the
-// dashboard knows it after a restart, with its own name and id as last read
-// (see ConsoleName in aurora.h; "" if never).
-struct KnownConsole { std::string address; long long seen; std::string id, name; };
-std::vector<KnownConsole> Known;  // Under SettingsLock.
 
 // How a console gets each game, as its "Games on this console" on the
 // dashboard says: folder, a game folder in xboxFolder (Hdd1:\NetISO), as
@@ -1799,11 +1806,17 @@ void BackOnline(Console& c, const char* how) {
 // NameEverySeconds besides, so a name changed on the console shows.
 const double NameEverySeconds = 600, NameRetrySeconds = 60;
 bool LookName(Console& c, const Options& o) {
-    std::string name, id, error;
+    std::string name, id, serial, error;
     c.nameAt=(long long)(Now()*1000);
-    if(!ConsoleName(c.address,o.namePort,name,id,error)) return false;
+    if(!ConsoleName(c.address,o.namePort,name,id,serial,error)) return false;
+    if(!serial.empty()) serial=web::Sha256Hex("NetDisc360/serial/v1"+serial);
     std::string was;
-    { std::lock_guard<std::mutex> hold(ConsoleLock); was=c.name; c.name=name; c.id=id; }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        c.identity.Media(id,serial);
+        if(name.empty()) return false;
+        was=c.name; c.name=name;
+    }
     if(was!=name) XboxLog(c,"its own name (Console Settings on it) is %s.",name.c_str());
     return true;
 }
@@ -1975,7 +1988,9 @@ public:
             DWORD index=DWORD((request[6]<<8)|request[7]);
             U64 offset=(U64(Read32(request+8))<<32)|Read32(request+12);
             DWORD length=Read32(request+16);
-            if(verbose_) Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
+            if(command!=Ping) expectingAdapter_=false;
+            if(verbose_ && !(command==Ping && index==consoleping::Adapter))
+                Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
             // NetDiscParty.xex's own: it isn't the console's disc drive, so
             // its connection doesn't count as one (Attach).
             if(command==PartyWait || command==PartySpinAsk || command==PartySignIn || command==PartyEditAsk || command==PartyJobAsk) {
@@ -2138,7 +2153,20 @@ private:
     }
     bool Handle(int command, DWORD index, U64 offset, DWORD length) {
         switch(command) {
-        case Ping: return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        case Ping: {
+            if(index==consoleping::Probe && offset==consoleping::Version && !length && !identified_) {
+                expectingAdapter_=true;
+                return SendAll(reinterpret_cast<const unsigned char*>(consoleping::Accept),8);
+            }
+            if(expectingAdapter_ && console_ && index==consoleping::Adapter && !length && offset && offset!=~U64(0)) {
+                std::string token=Lower(Hex8(DWORD(offset>>32))+Hex8(DWORD(offset)));
+                std::lock_guard<std::mutex> hold(ConsoleLock);
+                if(console_->identity.SetAdapter(token)) console_->nameAt=0;
+                identified_=true;
+            }
+            expectingAdapter_=false;
+            return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        }
         case GetIsoSize: {
             unsigned char reply[8];
             Write32(reply,iso_.IsOpen() ? DWORD(iso_.Size()/IsvrSector) : 0); Write32(reply+4,IsvrSector);
@@ -2255,6 +2283,7 @@ private:
     bool playPending_=false;  // The mount isn't counted as a play yet.
     std::vector<unsigned char> buffer_;
     bool pastEnd_;  // A read past the end of this mount was logged.
+    bool expectingAdapter_=false, identified_=false;
 };
 
 // Connections at once from one address. A console uses a few (NetISO, a
@@ -4219,25 +4248,23 @@ void RememberConsoles() {
     for(size_t i=0;i<consoles.size();++i) {
         long long at=consoles[i]->seenAt;
         if(at<0) continue;
-        {
-            std::lock_guard<std::mutex> hold(ConsoleLock);
-            if(consoles[i]->hiddenAt!=-2 && at<=consoles[i]->hiddenAt) continue;  // Forgotten on the dashboard.
-        }
         long long seen=(long long)time(NULL)-(long long)(Now()-at/1000.0);
-        std::string id, name;
-        { std::lock_guard<std::mutex> hold(ConsoleLock); id=consoles[i]->id; name=consoles[i]->name; }
-        bool known=false, renamed=false;
+        bool known=false, changed=false;
         {
+            std::lock_guard<std::mutex> consoleLock(ConsoleLock);
+            const Console& c=*consoles[i];
+            if(c.hiddenAt!=-2 && at<=c.hiddenAt) continue;  // Forgotten on the dashboard.
             std::lock_guard<std::mutex> hold(SettingsLock);
             for(size_t k=0;k<Known.size() && !known;++k) {
-                if(Known[k].address!=consoles[i]->text) continue;
+                if(Known[k].address!=c.text) continue;
                 Known[k].seen=seen; known=true;
-                if(!name.empty() && (Known[k].name!=name || Known[k].id!=id)) { Known[k].name=name; Known[k].id=id; renamed=true; }
+                if(!c.name.empty() && Known[k].name!=c.name) { Known[k].name=c.name; changed=true; }
+                if(Known[k].identity!=c.identity) { Known[k].identity=c.identity; changed=true; }
             }
-            if(!known) { KnownConsole c = {consoles[i]->text, seen, id, name}; Known.push_back(c); }
+            if(!known) Known.push_back({c.text,seen,c.name,c.identity});
         }
         std::map<DWORD,long long>::iterator last=saved.find(consoles[i]->address);
-        if(!known || renamed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
+        if(!known || changed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
     }
     if(save) Save();
 }
@@ -4562,11 +4589,20 @@ bool Save() {
     for(long long i=n+1;i<=before;++i) f.Remove(("tile_choice"+Number(i)).c_str());
     before=Listed(f,"consoles");
     f.Set("consoles",Number((long long)known.size()));
-    // address|seen, then |id|name once its name was read (the name last: no bar is in it).
-    for(size_t i=0;i<known.size();++i)
-        f.Set(("console"+Number((long long)i+1)).c_str(),known[i].address+"|"+Number(known[i].seen)+
-              (known[i].name.empty() ? std::string() : "|"+known[i].id+"|"+known[i].name));
-    for(long long i=(long long)known.size()+1;i<=before;++i) f.Remove(("console"+Number(i)).c_str());
+    // Preserve address|seen[|id|name] for older builds. Bind the extra
+    // digests to the address too in case an older build reorders the list.
+    for(size_t i=0;i<known.size();++i) {
+        const KnownConsole& c=known[i];
+        std::string n=Number((long long)i+1), key="console_identity"+n;
+        f.Set(("console"+n).c_str(),c.address+"|"+Number(c.seen)+
+              (c.name.empty() && c.identity.udn.empty() ? std::string() : "|"+c.identity.udn+"|"+c.name));
+        if(c.identity.serial.empty() && c.identity.adapter.empty()) f.Remove(key.c_str());
+        else f.Set(key.c_str(),c.address+"|"+c.identity.serial+"|"+c.identity.adapter);
+    }
+    for(long long i=(long long)known.size()+1;i<=before;++i) {
+        f.Remove(("console"+Number(i)).c_str());
+        f.Remove(("console_identity"+Number(i)).c_str());
+    }
     SaveParty(f,party);
     SavePartyPresets(f,PartyPresetsNow());
     SaveGuestProfiles(f,GuestProfilesNow());
@@ -4753,9 +4789,19 @@ bool LoadConfig(Options& o) {
         std::string value=f.Get(("console"+Number(i)).c_str());
         size_t bar=value.find('|');
         if(bar==std::string::npos || !bar) continue;
-        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), std::string()};
+        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), consoleid::Identity()};
         size_t idAt=value.find('|',bar+1), nameAt=idAt==std::string::npos ? idAt : value.find('|',idAt+1);
-        if(nameAt!=std::string::npos) { c.id=value.substr(idAt+1,nameAt-idAt-1); c.name=value.substr(nameAt+1); }
+        if(nameAt!=std::string::npos) {
+            c.identity.Media(Lower(value.substr(idAt+1,nameAt-idAt-1)),"");
+            c.name=value.substr(nameAt+1);
+        }
+        std::string extra=f.Get(("console_identity"+Number(i)).c_str());
+        size_t split=extra.find('|',bar+1);
+        if(split!=std::string::npos && extra.substr(0,bar+1)==c.address+"|") {
+            std::string serial=extra.substr(bar+1,split-bar-1), adapter=extra.substr(split+1);
+            if(consoleid::Digest(serial,64)) c.identity.serial=serial;
+            if(consoleid::Digest(adapter,16)) c.identity.adapter=adapter;
+        }
         known.push_back(c);
     }
     // The LAN party: its consoles are addresses (a file made by hand could have anything).
@@ -6598,8 +6644,8 @@ void State(web::Reply& out) {
             if(c.Forgotten()) continue;
             long long at=c.seenAt;
             // Its own name, or as last read (the settings file's).
-            std::string name=c.name, id=c.id;
-            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) { name=known[k].name; id=known[k].id; }
+            std::string name=c.name, id=c.identity.udn;
+            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) name=known[k].name;
             j.Open('{').Set("address",c.text).Set("name",name).Set("id",id).Set("connections",c.connections.load()).Set("sent",(unsigned long long)c.sent.load());
             j.Set("ftp",c.ftp.load()).Set("synced",c.synced.load()).Set("mounted",config::ToUtf8(WithoutIso(c.mounted))).Set("push",c.push.load());
             if(c.pushTotal) j.Key("pushing").Open('{').Set("done",c.pushDone.load()).Set("total",c.pushTotal.load()).Close('}');
@@ -6623,7 +6669,7 @@ void State(web::Reply& out) {
         bool listed=false;
         for(size_t i=0;i<consoles.size() && !listed;++i) listed=known[k].address==consoles[i]->text;
         if(listed) continue;
-        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].id).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
+        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].identity.udn).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
         j.Set("playing",false).Set("inAurora",false).Set("ping",-1).Set("answers",false).Set("offline",false).Set("answered",0LL);
         j.Set("push",o.xboxes.empty() || std::find(o.xboxes.begin(),o.xboxes.end(),inet_addr(known[k].address.c_str()))!=o.xboxes.end());
         j.Set("seen",known[k].seen).Key("rate").Open('[').Close(']').Key("events").Open('[').Close(']');
@@ -8212,23 +8258,23 @@ struct StatsState {
 } StatsNow;
 std::atomic<bool> StatsAsked(false);
 
-// Count the same consoles as the dashboard. A saved console may not have
+// Prefer current evidence at an address. A saved console may not have
 // reconnected since startup, and a new one may not have been saved yet.
 long long StatsConsoleCount() {
-    std::set<std::string> addresses;
+    consoleid::Endpoints endpoints;
     {
         std::lock_guard<std::mutex> hold(SettingsLock);
-        for(size_t i=0;i<Known.size();++i) addresses.insert(Known[i].address);
+        for(const auto& c:Known) endpoints[c.address]=c.identity;
     }
     {
         std::lock_guard<std::mutex> hold(ConsoleLock);
         for(size_t i=0;i<Consoles.size();++i) {
             const Console& c=*Consoles[i];
-            if(c.Forgotten()) addresses.erase(c.text);
-            else addresses.insert(c.text);
+            if(c.Forgotten()) endpoints.erase(c.text);
+            else endpoints[c.text]=c.identity;
         }
     }
-    return (long long)addresses.size();
+    return consoleid::Count(endpoints);
 }
 
 // The report as it would be sent now (with the install id o has, or a
@@ -15378,12 +15424,13 @@ void Api(const web::Request& r, web::Reply& out) {
         std::string address;
         Text(body,"address",address);
         {
-            std::lock_guard<std::mutex> hold(SettingsLock);
-            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
-        }
-        {
             std::lock_guard<std::mutex> hold(ConsoleLock);
-            for(size_t i=0;i<Consoles.size();++i) if(address==Consoles[i]->text) Consoles[i]->hiddenAt=Consoles[i]->seenAt;
+            std::lock_guard<std::mutex> settings(SettingsLock);
+            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
+            for(auto c:Consoles) if(address==c->text) {
+                c->hiddenAt=c->seenAt;
+                if(!c->connections) { c->identity=consoleid::Identity(); c->nameAt=0; }
+            }
         }
         Save();
         out.body="{\"ok\":true}";
