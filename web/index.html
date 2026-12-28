@@ -6559,8 +6559,19 @@ function consoleChecks(r) {
         : wzCheck('info', title + ' is plugin ' + p.slot, unknown || 'It isn\u2019t from a release on GitHub (a build of your own?).'));
     }).catch(() => line.replaceWith(wzCheck('info', title + ' is plugin ' + p.slot, 'GitHub didn\u2019t answer, so its version wasn\u2019t checked.')));
   };
-  release(tiles, 'marcusisdahl/NetDisc360', ['netdisc360.xex', 'netisotiles.xex'], tiles ? tiles.name : 'NetDisc360.xex',
-    wzCheck('warn', 'NetDisc360.xex isn\u2019t loaded', ['It is the disc drive the games come from, keeps the Guide working in games and handles disc swaps. Get it from NetDisc360\u2019s release and add it to ', h('code', where), '.']));
+  // NetDisc360.xex: the one this server carries is this server's version.
+  // Releases from 1.2 on ship it only in a 7z, so GitHub's list knows only
+  // older ones by their SHA-256.
+  if (tiles && tiles.found && tiles.sameAsServer) out.push(wzCheck('good', tiles.name + ' ' + S.version + ' is plugin ' + tiles.slot, 'The same version as this NetDisc360.'));
+  else if (tiles && tiles.found && tiles.name.toLowerCase() === 'netdisc360.xex') {
+    const line = wzCheck('warn', tiles.name + ' is plugin ' + tiles.slot, 'It isn\u2019t the one NetDisc360 ' + S.version + ' comes with. The Health page can put this version on, or copy it from the 7z on NetDisc360\u2019s release over ' + tiles.path + '.');
+    out.push(line);
+    fromRelease('marcusisdahl/NetDisc360', tiles.sha256, ['netdisc360.xex']).then(v => {
+      if (v.version) line.replaceWith(wzCheck('warn', tiles.name + ' ' + v.version + ' is plugin ' + tiles.slot, ['NetDisc360 ' + S.version + ' comes with another version. The Health page can put it on, or copy it from the 7z on ', h('a', { href: 'https://github.com/marcusisdahl/NetDisc360/releases/latest', target: '_blank', rel: 'noopener noreferrer' }, 'NetDisc360\u2019s release'), ' over ', h('code', tiles.path), '.']));
+    }).catch(() => {});
+  }
+  else release(tiles, 'marcusisdahl/NetDisc360', ['netdisc360.xex', 'netisotiles.xex'], tiles ? tiles.name : 'NetDisc360.xex',
+    wzCheck('warn', 'NetDisc360.xex isn\u2019t loaded', ['It is the disc drive the games come from, keeps the Guide working in games and handles disc swaps. Get it from the 7z on NetDisc360\u2019s release and add it to ', h('code', where), '.']));
   release(usb, 'marcusisdahl/NetUsb360', ['netusb360.xex', 'netusb360-acksmall.xex', 'usbnet360.xex', 'usbnet360-acksmall.xex'], usb ? usb.name : '', null,
     ['Not a NetUsb360 release. ', h('a', { href: 'https://github.com/marcusisdahl/NetUsb360/releases/latest', target: '_blank', rel: 'noopener noreferrer' }, 'NetUsb360'), ' loads games faster with a gigabit USB adapter.']);
   if (r.plugins.length > 5) out.push(wzCheck('warn', 'launch.ini has ' + r.plugins.length + ' plugins', 'DashLaunch loads 5 at most.'));
