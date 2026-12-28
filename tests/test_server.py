@@ -3313,6 +3313,17 @@ print('lua ok')
         self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 127.0.0.9, this computer's address before; it names 127.0.0.1 now", out)
         with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
             self.assertEqual(f.read(), "; NetDisc360.xex\r\nwait = 90\r\nServer = 127.0.0.1:4323\r\n")
+        # The example NetDisc360.ini from the release's 7z, not filled in yet:
+        # its placeholder gets this computer's address too.
+        with open(os.path.join(ROOT, "store", "NetDisc360.ini"), newline="") as f:
+            example = f.read()
+        self.assertIn("server=192.168.1.1", example)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), "w", newline="") as f:
+            f.write(example)
+        out = self.push(extra=["--config", config])
+        self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 192.168.1.1, the example address it came with; it names 127.0.0.1 now", out)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
+            self.assertEqual(f.read(), example.replace("server=192.168.1.1", "server=127.0.0.1"))
         os.remove(os.path.join(usb, "Plugins", "NetDisc360.ini"))
         with open(os.path.join(usb, "launch.ini"), "w") as f:
             f.write("[Paths]\nDefault = Hdd:\\Apps\\Aurora\\Aurora.xex\n[Plugins]\nplugin1 = Usb:\\Plugins\\NetISO.xex\n")

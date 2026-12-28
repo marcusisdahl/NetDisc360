@@ -7378,6 +7378,9 @@ std::string PluginServerOnConsole(FtpClient& ftp, const std::string& folder, std
 // console from an address on the console's own network (not Docker's). The
 // plugins read the file as the console starts, so it needs a restart then.
 const double FollowQuietSeconds = 600;
+// server= in the example NetDisc360.ini that comes with the plugin
+// (store/NetDisc360.ini): a placeholder, not a server.
+const char ExampleServer[]="192.168.1.1";
 void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options& o) {
     long long seen=console.seenAt;
     if(console.connections>0 || (seen>=0 && Now()*1000-seen<FollowQuietSeconds*1000)) return;
@@ -7431,6 +7434,9 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         DWORD before=inet_addr(old.c_str());
         bool had;
         { std::lock_guard<std::mutex> hold(SettingsLock); had=std::find(OwnAddresses.begin(),OwnAddresses.end(),old)!=OwnAddresses.end(); }
+        // The example NetDisc360.ini in the release's 7z names ExampleServer
+        // until it's filled in: it gets this computer's address the same way.
+        if(old==ExampleServer) had=true;
         if(old==now || before==INADDR_NONE || !before || !had || std::find(current.begin(),current.end(),old)!=current.end()) continue;
         IsvrClient probe(3);
         if(probe.Connect(before,o.port,3) && probe.Ping()) {
@@ -7440,7 +7446,8 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         }
         std::string fixed=text.substr(0,at)+now+text.substr(stop);
         if(!StoreChecked(ftp,path,fixed)) { XboxLog(console,"couldn't write %s: %s",path.c_str(),ftp.Error()); return; }
-        XboxLog(console,"its %s (%s) named %s, this computer's address before; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),now);
+        XboxLog(console,"its %s (%s) named %s, %s; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),
+                old==ExampleServer ? "the example address it came with" : "this computer's address before",now);
         XboxEvent(console,EventWarning,std::string("Restart the Xbox: it looks for this PC at its new address, ")+now);
 #ifdef _WIN32
         if(InTray) Notify("Restart your Xbox",std::string("This PC's address changed to ")+now+". "+console.text+" was told; restart the Xbox so it finds the games again.","#consoles");

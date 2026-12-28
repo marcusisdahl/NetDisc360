@@ -13,9 +13,9 @@ This is only the console's part. NetDisc360 needs two things:
 
 To set up the console:
 
-1. Make a text file NetDisc360.ini next to NetDisc360.xex with the line
-   server= and your PC's IP address, for example server=192.168.1.20.
-   NetDisc360's dashboard shows it, and its setup wizard can make this file.
+1. Open NetDisc360.ini, next to NetDisc360.xex, and change server=192.168.1.1
+   to your PC's IP address, for example server=192.168.1.20. NetDisc360's
+   dashboard shows it, and its Health page can write it in for you.
 2. Open launch.ini (DashLaunch's settings file, on the root of your USB drive
    or Hdd:) and add the plugin. Use the folder the store put this file in;
    Hdd:\Apps\NetDisc360\ is the usual one. If you use NetUsb360, it stays
