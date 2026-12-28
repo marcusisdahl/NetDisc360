@@ -14811,7 +14811,7 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     std::string kept;
     auto readIni=[&]() -> bool { if(!ftp.Retrieve(ini.path.c_str(),iniData,256<<10)) { error=std::string("Couldn't read ")+ini.path+": "+ftp.Error(); return false; } return true; };
     auto keep=[&](const std::string& path, const std::vector<unsigned char>& data) -> bool {
-        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text,path.c_str(),config::FromUtf8(kept).c_str()); return true; }
+        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text.c_str(),path.c_str(),config::FromUtf8(kept).c_str()); return true; }
         error="Couldn't keep a copy of "+path+" first, so it wasn't changed.";
         return false;
     };
@@ -14888,17 +14888,17 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(ListedFile(ftp,done,listings)) ftp.Delete(done.c_str());
         for(size_t at=1;(at=std::string(LinkOffScriptPath).find('/',at))!=std::string::npos;++at) EnsureFolder(ftp,o.aurora+std::string(LinkOffScriptPath).substr(0,at));
         if(!StoreChecked(ftp,script,LinkOffScript(done))) { error="Couldn't write "+script+": "+ftp.Error(); return false; }
-        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text,script.c_str());
+        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text.c_str(),script.c_str());
         ftp.Close();
         AuroraWeb aurora(address,o.auroraWebPort,o.auroraWebUser,o.auroraWebPassword,5);
         if(o.restartAurora && aurora.RestartAurora()) {
             { std::lock_guard<std::mutex> hold(HealthLock); HealthRestartedAt[address]=(long long)(Now()*1000); }
-            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text);
+            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text.c_str());
             note="Aurora restarts now and turns LiNK off as it starts. Then restart the Xbox, so Nova starts without it.";
         } else note="Aurora turns LiNK off the next time it starts. Restart Aurora, then the Xbox, so Nova starts without it.";
         return true;
     }
-    Log("Xbox %s: %s",text,note.c_str());
+    Log("Xbox %s: %s",text.c_str(),note.c_str());
     return true;
 }
 
