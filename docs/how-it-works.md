@@ -69,3 +69,9 @@ These go in a game folder's `netiso.ini` and help find out what breaks on a cons
 - `mount_only=1` mounts the game and goes back to Aurora without starting it.
 - `start=aurora|nova|media` picks how the disc is started: as Aurora's disc entry does (the default), as Nova's file browser does, or whatever disc is in the drive, as the dashboard does. If the chosen start fails, the launcher tries `nova`.
 - `tiles=aurora` has `NetDisc360.xex` mount from inside Aurora instead, the older way, with no loading screen and no cancel.
+
+## NetISO Sync (for other NetISO servers)
+
+You don't need this with NetDisc360's own server, and it isn't part of the release downloads. If your PC runs another NetISO server (`netiso-srv`, `server.exe`) instead of NetDisc360, NetISO Sync makes the game folders from the console. `build\NetISO Sync\` (made by `.\build.ps1`) is the launcher without a game: copied to `Hdd1:\Apps\NetISO Sync` and started from Aurora, it asks the NetISO server for its ISOs, writes and removes game folders the way `NetDisc360.exe` does, and returns to Aurora. It reads ISOs only (no extracted folders or GOD packages, which only `NetDisc360.exe` serves) and doesn't change Aurora's category or start a scan.
+
+`server=` in its `netiso.ini` names the server if `netiso.xex.txt` doesn't, and `after=` names what to start when it's done (to run it at every boot as DashLaunch's Default, set `after=` to Aurora's XEX). `tools\netiso_aurora.py` makes the same folders on a PC, for copying by hand.
