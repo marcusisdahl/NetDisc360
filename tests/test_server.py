@@ -135,7 +135,7 @@ def build_server():
     sources = [os.path.join(ROOT, p) for p in ("server/main.cpp", "server/discs.cpp", "server/discmap.cpp", "server/xefu.cpp", "server/ftp.cpp",
                                                "server/web.cpp", "server/config.cpp", "server/backup.cpp", "server/update.cpp",
                                                "server/installed.cpp", "server/aurora.cpp", "server/auroradb.cpp", "server/titleupdates.cpp", "server/system.cpp", "server/saves.cpp", "server/wake.cpp",
-                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/health.cpp",
+                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/stats.cpp", "server/health.cpp",
                                                "server/compress.cpp", "server/tasks.cpp", "server/codecs.cpp", "shared/library.cpp", "shared/isvr.cpp")]
     subprocess.run(["g++", "-std=c++11", "-O1", "-Wall", "-pthread", "-include", os.path.join(HERE, "posix_compat.h"),
                     "-o", SERVER] + sources, check=True)
@@ -424,8 +424,10 @@ class MediaSharing(http.server.ThreadingHTTPServer):
     it: its own name (friendlyName) and fixed id (UDN)."""
     daemon_threads = True
 
-    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0):
+    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0,
+                 serial="466874784105"):
         outer = self
+        self.serial = serial
         self.name, self.udn, self.model, self.asked = name, udn, model, 0
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -437,8 +439,8 @@ class MediaSharing(http.server.ThreadingHTTPServer):
                 body = ('<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major>'
                         '<minor>0</minor></specVersion><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
                         '<manufacturer>Microsoft Corporation</manufacturer><modelName>%s</modelName><modelNumber>2</modelNumber>'
-                        '<friendlyName>%s</friendlyName><serialNumber>466874784105</serialNumber><UDN>%s</UDN></device></root>'
-                        % (outer.model, outer.name, outer.udn)).encode()
+                        '<friendlyName>%s</friendlyName><serialNumber>%s</serialNumber><UDN>%s</UDN></device></root>'
+                        % (outer.model, outer.name, outer.serial, outer.udn)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", 'text/xml; charset="utf-8"')
                 self.send_header("Connection", "close")
@@ -740,8 +742,8 @@ def xbe(title_id):
 class Client:
     """The NetISO protocol, as the console's plugin speaks it."""
 
-    def __init__(self, port):
-        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+    def __init__(self, port, source=None):
+        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10, source_address=(source, 0) if source else None)
 
     def close(self):
         self.conn.close()
@@ -3313,6 +3315,17 @@ print('lua ok')
         self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 127.0.0.9, this computer's address before; it names 127.0.0.1 now", out)
         with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
             self.assertEqual(f.read(), "; NetDisc360.xex\r\nwait = 90\r\nServer = 127.0.0.1:4323\r\n")
+        # The example NetDisc360.ini from the release, not filled in yet:
+        # its placeholder gets this computer's address too.
+        with open(os.path.join(ROOT, "store", "NetDisc360.ini"), newline="") as f:
+            example = f.read()
+        self.assertIn("server=192.168.1.1", example)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), "w", newline="") as f:
+            f.write(example)
+        out = self.push(extra=["--config", config])
+        self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 192.168.1.1, the example address it came with; it names 127.0.0.1 now", out)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
+            self.assertEqual(f.read(), example.replace("server=192.168.1.1", "server=127.0.0.1"))
         os.remove(os.path.join(usb, "Plugins", "NetDisc360.ini"))
         with open(os.path.join(usb, "launch.ini"), "w") as f:
             f.write("[Paths]\nDefault = Hdd:\\Apps\\Aurora\\Aurora.xex\n[Plugins]\nplugin1 = Usb:\\Plugins\\NetISO.xex\n")
@@ -6367,8 +6380,12 @@ class Dashboard(DashboardTest):
         ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")  # A port free on 127.0.0.2 itself.
         ftp_port = ftp.server_address[1]
         threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        # The NetDisc360.xex this server carries: the same file as the console's.
+        plugin = os.path.join(self.tmp.name, "NetDisc360.xex")
+        with open(plugin, "wb") as f:
+            f.write(b"DRIVE")
         try:
-            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port))
+            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port), "--plugin", plugin)
             found = self.json("POST", "/api/consoles/find", {"around": "127.0.0.2"})
             self.assertEqual(found["networks"], ["127.0.0.0/24"])
             self.assertEqual([(c["address"], c["aurora"]) for c in found["found"]], [("127.0.0.2", True)])
@@ -6387,6 +6404,8 @@ class Dashboard(DashboardTest):
             self.assertEqual([gone["kind"], gone["found"]], ["other", False])
             # The plugin's name since it has its own disc drive, from the hard drive as on an RGH console.
             self.assertEqual([drive["slot"], drive["kind"], drive["found"], drive["sha256"]], [4, "tiles", True, hashlib.sha256(b"DRIVE").hexdigest()])
+            # Whether it is the version this server comes with (releases have it only in the 7z).
+            self.assertEqual([drive["sameAsServer"], tiles["sameAsServer"]], [True, False])
             # server= in the NetDisc360.ini next to it, the port left off.
             self.assertEqual([drive[k] for k in ("txt", "server", "serverFrom")], [True, "10.0.0.7", "/Hdd1/Plugins/NetDisc360.ini"])
             # A login typed in the wizard is tried before it's saved.
@@ -6467,8 +6486,36 @@ class Dashboard(DashboardTest):
             r, checks = check()
             self.assertEqual(checks["plugin-base"], ("good", ""))
             self.assertEqual(checks["server"], ("good", ""))
+            self.assertTrue(r["drive"]["sameAsServer"])
+            self.assertNotIn("plugin-different", checks)
             self.assertNotIn("netiso-first", checks)
             self.assertEqual(self.call("POST", "/api/health/fix", {"address": "127.0.0.2", "fix": "netiso-off"})[0], 400)
+
+            # A valid XEX at the right base can still be an older dev build.
+            current = os.path.join(xbox, "Usb0", "NetDisc360.xex")
+            previous = plugin_xex(0x91C00000) + b"other build"
+            with open(current, "wb") as f:
+                f.write(previous)
+            r, checks = check()
+            self.assertEqual(checks["plugin-different"], ("warn", "plugin-update"))
+            self.assertFalse(r["drive"]["sameAsServer"])
+            update = {"address": "127.0.0.2", "fix": "plugin-update",
+                      "sha256": r["drive"]["sha256"], "serverSha256": r["drive"]["serverSha256"]}
+            for key in ("sha256", "serverSha256"):
+                self.assertEqual(self.call("POST", "/api/health/fix", dict(update, **{key: "0" * 64}))[0], 400)
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), previous)
+            self.assertIn("NetDisc360.xex", self.json("POST", "/api/health/fix", update)["note"])
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), plugin_xex(0x91C00000))
+            copies = []
+            for filename in os.listdir(kept):
+                if filename.startswith("NetDisc360.xex-"):
+                    with open(os.path.join(kept, filename), "rb") as f:
+                        copies.append(f.read())
+            self.assertIn(previous, copies)
+            self.assertNotIn("plugin-different", check()[1])
+            self.assertEqual(self.call("POST", "/api/health/fix", update)[0], 400)
 
             # LiNK: a script turns it off once as Aurora starts (no Aurora web server here to restart it).
             self.assertIn("the next time it starts", fix("link-off"))
@@ -8543,6 +8590,204 @@ class Dashboard(DashboardTest):
 
 NODE = shutil.which("node")
 SYNC_OWNER = "owner-key-for-the-sync-tests-0123"
+
+
+@unittest.skipUnless(NODE, "needs node, for the statistics Worker")
+class Statistics(DashboardTest):
+    """Anonymous usage statistics, against the statistics Worker (stats/)
+    run by tests/stats_worker.mjs with its storage in memory."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = subprocess.Popen([NODE, os.path.join(HERE, "stats_worker.mjs")],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        line = self.worker.stdout.readline()
+        self.assertTrue(line.startswith("listening "), line)
+        self.url = "http://127.0.0.1:%d" % int(line.split()[1])
+        self.seen = []
+        self.reader = threading.Thread(target=lambda: [self.seen.append(l.strip()) for l in self.worker.stdout], daemon=True)
+        self.reader.start()
+
+    def tearDown(self):
+        self.worker.kill()
+        self.worker.wait()
+        self.reader.join(5)
+        self.worker.stdout.close()
+        super().tearDown()
+
+    def start(self, *extra):
+        super().start("--stats-url", self.url, "--stats-delay", "1", *extra)
+
+    @staticmethod
+    def wait_for(condition, seconds):
+        deadline = time.time() + seconds
+        while not condition() and time.time() < deadline:
+            time.sleep(0.2)
+        return condition()
+
+    def reports(self):
+        return [json.loads(l[7:]) for l in list(self.seen) if l.startswith("report ")]
+
+    def console_count(self):
+        return self.json("GET", "/api/stats")["report"]["consoles"]
+
+    def plugin(self, address, token):
+        with contextlib.closing(Client(self.port, address)) as c:
+            c.request(0, index=0x4e44, offset=1)
+            self.assertEqual(exact(c.conn, 8), b"ISVRid01")
+            c.request(0, index=0x4e49, offset=token)
+            self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+            self.assertEqual(c.ping(), b"ISVRokOK")
+
+    def saved_settings(self):
+        if not os.path.exists(self.config):
+            return ""
+        with open(self.config) as f:
+            return f.read()
+
+    def test_plugin_follows_an_ip_change_without_media_sharing(self):
+        one, two = "127.0.0.1", "127.0.0.2"
+        token = 0x81ab23456789cdef
+        self.start("--xbox", one, "--xbox", two)
+        self.plugin(one, token)
+        with contextlib.closing(Client(self.port, two)) as c:
+            self.assertEqual(c.ping(), b"ISVRokOK")
+            # An unnegotiated token, unknown version or empty token is ignored.
+            for index, offset in [(0x4e49, token), (0x4e44, 2), (0x4e49, token)]:
+                c.request(0, index=index, offset=offset)
+                self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+        self.plugin(two, 0)
+        self.assertEqual(self.console_count(), 2)
+        self.plugin(two, token)
+        self.assertEqual(self.console_count(), 1)
+        # The controls still have two distinct network destinations.
+        self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), 2)
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count("%016x" % token) == 2, 20))
+        self.restart("--xbox", two)
+        self.assertEqual(self.console_count(), 1)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 1)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("%016x" % token, json.dumps(self.reports()))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()))
+        self.plugin(two, token + 1)  # A different console took this address.
+        self.assertEqual(self.console_count(), 2)
+        self.json("POST", "/api/forget", {"address": one})
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(one + "|", self.saved_settings())
+
+    def test_old_media_id_matches_new_plugin(self):
+        udn = "46687478-4105-2000-0000-0022484be1c5"
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000|%s|FABLE\nconsole2=127.0.0.3|1700000000|%s|RENAMED\n" % (udn, udn))
+        self.start("--xbox", "127.0.0.2")
+        self.assertEqual(self.console_count(), 2)
+        token = hashlib.sha1(b"NetDisc360/adapter/v1" + bytes.fromhex(udn[-12:])).digest()[:8]
+        self.plugin("127.0.0.2", int.from_bytes(token, "big"))
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(udn, json.dumps(self.json("GET", "/api/stats")["report"]))
+
+    def test_serial_across_adapters_and_conflicting_ids(self):
+        # Identical names, two adapters on one Xbox, and a second Xbox
+        # reporting the first one's UDN. A blank serial never identifies a box.
+        first = MediaSharing()
+        self.addCleanup(first.close)
+        addresses = ["127.0.0.%d" % i for i in range(1, 6)]
+        for address, serial, udn in zip(addresses[1:],
+                                       [first.serial, "123456789012", "000000000000", ""],
+                                       [first.udn[:-1] + "6", first.udn, "uuid:invalid", "uuid:invalid"]):
+            sharing = MediaSharing(host=address, port=first.port, udn=udn, serial=serial)
+            self.addCleanup(sharing.close)
+        self.start("--name-port", str(first.port), *[arg for ip in addresses for arg in ("--xbox", ip)])
+        for address in addresses:
+            with contextlib.closing(Client(self.port, address)) as c:
+                self.assertEqual(c.ping(), b"ISVRokOK")
+        def named():
+            return all(c["name"] == "FABLE" for c in self.json("GET", "/api/state")["consoles"])
+        self.assertTrue(self.wait_for(named, 15))
+        self.assertEqual(self.console_count(), 4)
+        digest = hashlib.sha256(("NetDisc360/serial/v1" + first.serial).encode()).hexdigest()
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count(digest) == 2, 20))
+        self.assertNotIn(first.serial, self.saved_settings())
+        self.restart()
+        self.assertEqual(self.console_count(), 4)
+        report = json.dumps(self.json("GET", "/api/stats")["report"])
+        for value in (digest, first.serial, "FABLE", first.udn[5:].lower()):
+            self.assertNotIn(value, report)
+
+    def test_reports_known_consoles_across_restarts(self):
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000\nconsole2=127.0.0.2|1700000000\n")
+
+        def check_count(expected):
+            self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), expected)
+            self.assertEqual(self.json("GET", "/api/stats")["report"]["consoles"], expected)
+
+        self.start()
+        check_count(2)  # Neither console has connected since startup.
+        self.json("POST", "/api/settings", {"xboxes": "127.0.0.1, 127.0.0.3"})
+        check_count(3)  # One also remembered, one new, one still offline.
+        self.restart()
+        check_count(3)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 3)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()[0]))
+
+        self.json("POST", "/api/forget", {"address": "127.0.0.2"})
+        check_count(2)
+        self.json("POST", "/api/forget", {"address": "127.0.0.1"})
+        check_count(1)
+        with contextlib.closing(Client(self.port)) as client:
+            client.ping()
+            check_count(2)  # The forgotten console returned.
+
+    def test_sends_nothing_until_asked_then_only_totals(self):
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.start()
+        state = self.json("GET", "/api/state")
+        self.assertEqual(state["settings"]["statsShare"], "")
+        stats = self.json("GET", "/api/stats")
+        self.assertFalse(stats["asked"])
+        # The preview is what would go, with a stand-in id until there is one.
+        self.assertEqual(sorted(stats["report"]), ["consoles", "features", "gameStarts", "games", "hoursPlayed", "install", "kinds", "os", "peakMBps",
+                                                   "streamedGB", "tileMode", "v", "version"])
+        self.assertEqual(stats["report"]["kinds"], {"iso": 1, "extracted": 0, "god": 0, "compressed": 0, "xbox1": 0})
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        time.sleep(3)
+        self.assertEqual(self.reports(), [])
+        # Yes: a random id, and the report goes soon.
+        stats = self.json("POST", "/api/stats", {"share": True})
+        self.assertEqual(stats["share"], "yes")
+        install = stats["report"]["install"]
+        self.assertRegex(install, "^[0-9a-f]{32}$")
+        self.assertTrue(self.wait_for(lambda: self.reports(), 15))
+        sent = self.reports()[0]
+        self.assertEqual(sent, stats["report"] | {"games": sent["games"], "consoles": sent["consoles"]})
+        self.assertEqual(sent["games"], 1)
+        text = json.dumps(sent)
+        for private in ("Halo", "127.0.0.1", self.isos, "4D5307E6"):
+            self.assertNotIn(private, text)
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        everyone = self.json("GET", "/api/stats/everyone")
+        self.assertEqual(everyone["installs"], 1)
+        self.assertEqual(everyone["games"], 1)
+        # The choice and the id are kept, and the totals file is there.
+        self.restart()
+        self.assertEqual(self.json("GET", "/api/stats")["report"]["install"], install)
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(self.config), "stats.ini")))
+        # No: the id goes, and the Worker is asked to forget it.
+        stats = self.json("POST", "/api/stats", {"share": False})
+        self.assertEqual(stats["share"], "no")
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        self.assertTrue(self.wait_for(lambda: any(l == "forget /v1/report/" + install for l in self.seen), 10))
+        with open(self.config) as f:
+            text = f.read()
+        self.assertIn("stats_share=no", text)
+        self.assertNotIn(install, text)
+        self.assertEqual(self.call("POST", "/api/stats", {"share": "maybe"})[0], 400)
 
 
 @unittest.skipUnless(NODE, "needs node, for the sync Worker")

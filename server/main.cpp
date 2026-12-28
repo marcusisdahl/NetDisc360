@@ -17,6 +17,7 @@
 #include "compress.h"
 #include "tasks.h"
 #include "config.h"
+#include "console_identity.h"
 #include "discmap.h"
 #include "discs.h"
 #include "health.h"
@@ -24,6 +25,7 @@
 #include "guests.h"
 #include "picture.h"
 #include "saves.h"
+#include "stats.h"
 #include "sync.h"
 #include "installed.h"
 #include "party.h"
@@ -184,6 +186,10 @@ struct Options {
     // this computer's key there (kept protected like the passwords), and its
     // device id and name there. No key: no sync.
     std::string syncUrl, syncKey, syncId, syncName;
+    // Anonymous usage statistics (StatsLoop, stats.h): "" until the user was
+    // asked, then "yes" or "no"; the random install id (only while yes); and
+    // the statistics Worker's address (--stats-url for the tests).
+    std::string statsShare, statsId, statsUrl;
     std::string xboxUnity;  // XboxUnity's API (see titleupdates.h); --xboxunity for the tests.
     // Microsoft's servers that still have each title's icon (see GodArt):
     // download.xbox.com's address, then image.xboxlive.com's after a ;, or
@@ -205,7 +211,7 @@ struct Options {
                 pluginSet("NetISO.xex, NetIsoTiles.xex, xbdm.xex, AutoDNS.xex, JRPC2.xex"),
                 auroraWebUser("xboxhttp"), auroraWebPassword("xboxhttp"), auroraWebPort(9999), followAddress(true), keepAwake(true), autoOffMinutes(0), xbdmPort(XbdmPort),
                 namePort(ConsoleNamePort), showName(true), wake(true), saveBackup(true), saveKeep(10), saveDelay(10), saveRetry(60), saveFollow(true),
-                xboxUnity("https://xboxunity.net/Resources/Lib"), xboxImages("http://download.xbox.com;http://image.xboxlive.com"),
+                statsUrl("https://netdisc360-stats.isdahl.workers.dev"), xboxUnity("https://xboxunity.net/Resources/Lib"), xboxImages("http://download.xbox.com;http://image.xboxlive.com"),
                 tuAuto(true), tuAutoDelay(300), tuAutoRetry(3600), tileMode("folder") {}
 };
 // The dashboard changes the settings while the server runs, so they're read
@@ -735,7 +741,8 @@ struct Console {
     std::atomic<bool> recheck;
     // Its own name and fixed id (see ConsoleName in aurora.h; "" until read),
     // under ConsoleLock, and when NamesLoop last tried (Now() milliseconds).
-    std::string name, id;
+    std::string name;
+    consoleid::Identity identity;
     std::atomic<long long> nameAt;
     // This server's FTP sessions with it now (see Busy): Aurora is never
     // restarted while one is open (see SafeToRestart).
@@ -792,12 +799,18 @@ struct Console {
         dbListedAt[0]=dbListedAt[1]=0;
         for(int i=0;i<RateSeconds;++i) { rate[i]=0; rateSecond[i]=-1; }
     }
+    // Under ConsoleLock. A forgotten console shows up again when it returns.
+    bool Forgotten() const { return hiddenAt!=-2 && seenAt<=hiddenAt && !connections; }
     double RateAt(long long second) const { return rateSecond[second%RateSeconds]==second ? rate[second%RateSeconds] : 0; }
 };
 std::mutex ConsoleLock;  // Taken before SettingsLock when both are.
 std::vector<Console*> Consoles;  // Never removed, so a Console* stays valid.
 double Peak;             // The most sent to all consoles together in a second, under ConsoleLock.
 long long RateSecond=-1; // The latest second counted, under ConsoleLock.
+
+// Keep what we learned even when media sharing is off after a restart.
+struct KnownConsole { std::string address; long long seen; std::string name; consoleid::Identity identity; };
+std::vector<KnownConsole> Known;  // Under SettingsLock.
 
 // The console at address, added the first time it shows up; NULL for this PC
 // (the push's own connections), unless it was given with --xbox (the tests).
@@ -807,6 +820,13 @@ Console* ConsoleAt(DWORD address, bool* added=NULL) {
     std::lock_guard<std::mutex> hold(ConsoleLock);
     for(size_t i=0;i<Consoles.size();++i) if(Consoles[i]->address==address) return Consoles[i];
     Consoles.push_back(new Console(address));
+    {
+        std::lock_guard<std::mutex> settings(SettingsLock);
+        for(const auto& saved:Known) if(saved.address==Consoles.back()->text) {
+            Consoles.back()->identity=saved.identity;
+            break;
+        }
+    }
     if(added) *added=true;
     return Consoles.back();
 }
@@ -851,12 +871,6 @@ void FollowAllSoon();
 void SyncJson(::web::Json& j, const struct Options& o);
 void ConflictsJson(::web::Json& j);
 void RefreshWake(const Console& console, FtpClient& ftp, const Options& o);
-
-// A console that has used the server, kept in the settings file so the
-// dashboard knows it after a restart, with its own name and id as last read
-// (see ConsoleName in aurora.h; "" if never).
-struct KnownConsole { std::string address; long long seen; std::string id, name; };
-std::vector<KnownConsole> Known;  // Under SettingsLock.
 
 // How a console gets each game, as its "Games on this console" on the
 // dashboard says: folder, a game folder in xboxFolder (Hdd1:\NetISO), as
@@ -1793,11 +1807,17 @@ void BackOnline(Console& c, const char* how) {
 // NameEverySeconds besides, so a name changed on the console shows.
 const double NameEverySeconds = 600, NameRetrySeconds = 60;
 bool LookName(Console& c, const Options& o) {
-    std::string name, id, error;
+    std::string name, id, serial, error;
     c.nameAt=(long long)(Now()*1000);
-    if(!ConsoleName(c.address,o.namePort,name,id,error)) return false;
+    if(!ConsoleName(c.address,o.namePort,name,id,serial,error)) return false;
+    if(!serial.empty()) serial=web::Sha256Hex("NetDisc360/serial/v1"+serial);
     std::string was;
-    { std::lock_guard<std::mutex> hold(ConsoleLock); was=c.name; c.name=name; c.id=id; }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        c.identity.Media(id,serial);
+        if(name.empty()) return false;
+        was=c.name; c.name=name;
+    }
     if(was!=name) XboxLog(c,"its own name (Console Settings on it) is %s.",name.c_str());
     return true;
 }
@@ -1897,6 +1917,7 @@ void RateLoop() {
                     c.rate[second%RateSeconds]=rate; c.rateSecond[second%RateSeconds]=second;
                     total+=rate;
                 }
+                stats::AddStreamed((unsigned long long)total);
                 Peak=std::max(Peak,total);
                 RateSecond=second;
             }
@@ -1968,7 +1989,9 @@ public:
             DWORD index=DWORD((request[6]<<8)|request[7]);
             U64 offset=(U64(Read32(request+8))<<32)|Read32(request+12);
             DWORD length=Read32(request+16);
-            if(verbose_) Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
+            if(command!=Ping) expectingAdapter_=false;
+            if(verbose_ && !(command==Ping && index==consoleping::Adapter))
+                Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
             // NetDiscParty.xex's own: it isn't the console's disc drive, so
             // its connection doesn't count as one (Attach).
             if(command==PartyWait || command==PartySpinAsk || command==PartySignIn || command==PartyEditAsk || command==PartyJobAsk) {
@@ -2131,7 +2154,20 @@ private:
     }
     bool Handle(int command, DWORD index, U64 offset, DWORD length) {
         switch(command) {
-        case Ping: return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        case Ping: {
+            if(index==consoleping::Probe && offset==consoleping::Version && !length && !identified_) {
+                expectingAdapter_=true;
+                return SendAll(reinterpret_cast<const unsigned char*>(consoleping::Accept),8);
+            }
+            if(expectingAdapter_ && console_ && index==consoleping::Adapter && !length && offset && offset!=~U64(0)) {
+                std::string token=Lower(Hex8(DWORD(offset>>32))+Hex8(DWORD(offset)));
+                std::lock_guard<std::mutex> hold(ConsoleLock);
+                if(console_->identity.SetAdapter(token)) console_->nameAt=0;
+                identified_=true;
+            }
+            expectingAdapter_=false;
+            return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        }
         case GetIsoSize: {
             unsigned char reply[8];
             Write32(reply,iso_.IsOpen() ? DWORD(iso_.Size()/IsvrSector) : 0); Write32(reply+4,IsvrSector);
@@ -2212,7 +2248,7 @@ private:
         mounted_=found->name; mountedTitle_=found->titleId; pastEnd_=false;
         readSinceMount_=0; playPending_=console_!=NULL;
         Mounted();
-        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; }
+        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; stats::AddStart(); }
         if(!quiet_) {
             if(found->kind==DiscIso && iso_.Note()=="ISO") Log("%s: mounted %s.",peer_,found->name.c_str());
             else Log("%s: mounted %s (%s).",peer_,found->name.c_str(),iso_.Note().c_str());
@@ -2248,6 +2284,7 @@ private:
     bool playPending_=false;  // The mount isn't counted as a play yet.
     std::vector<unsigned char> buffer_;
     bool pastEnd_;  // A read past the end of this mount was logged.
+    bool expectingAdapter_=false, identified_=false;
 };
 
 // Connections at once from one address. A console uses a few (NetISO, a
@@ -4228,25 +4265,23 @@ void RememberConsoles() {
     for(size_t i=0;i<consoles.size();++i) {
         long long at=consoles[i]->seenAt;
         if(at<0) continue;
-        {
-            std::lock_guard<std::mutex> hold(ConsoleLock);
-            if(consoles[i]->hiddenAt!=-2 && at<=consoles[i]->hiddenAt) continue;  // Forgotten on the dashboard.
-        }
         long long seen=(long long)time(NULL)-(long long)(Now()-at/1000.0);
-        std::string id, name;
-        { std::lock_guard<std::mutex> hold(ConsoleLock); id=consoles[i]->id; name=consoles[i]->name; }
-        bool known=false, renamed=false;
+        bool known=false, changed=false;
         {
+            std::lock_guard<std::mutex> consoleLock(ConsoleLock);
+            const Console& c=*consoles[i];
+            if(c.hiddenAt!=-2 && at<=c.hiddenAt) continue;  // Forgotten on the dashboard.
             std::lock_guard<std::mutex> hold(SettingsLock);
             for(size_t k=0;k<Known.size() && !known;++k) {
-                if(Known[k].address!=consoles[i]->text) continue;
+                if(Known[k].address!=c.text) continue;
                 Known[k].seen=seen; known=true;
-                if(!name.empty() && (Known[k].name!=name || Known[k].id!=id)) { Known[k].name=name; Known[k].id=id; renamed=true; }
+                if(!c.name.empty() && Known[k].name!=c.name) { Known[k].name=c.name; changed=true; }
+                if(Known[k].identity!=c.identity) { Known[k].identity=c.identity; changed=true; }
             }
-            if(!known) { KnownConsole c = {consoles[i]->text, seen, id, name}; Known.push_back(c); }
+            if(!known) Known.push_back({c.text,seen,c.name,c.identity});
         }
         std::map<DWORD,long long>::iterator last=saved.find(consoles[i]->address);
-        if(!known || renamed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
+        if(!known || changed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
     }
     if(save) Save();
 }
@@ -4520,6 +4555,8 @@ bool Save() {
     f.Set("sync_key",o.syncKey.empty() ? std::string() : config::Protect(o.syncKey));
     f.Set("sync_id",o.syncId);
     f.Set("sync_name",o.syncName);
+    f.Set("stats_share",o.statsShare);
+    f.Set("stats_id",o.statsShare=="yes" ? o.statsId : std::string());
     f.Set("skip_installed",o.skipInstalled ? "1" : "0");
     f.Set("installed_folders",o.installedFolders);
     f.Set("aurora_scripts",o.auroraScripts ? "1" : "0");
@@ -4575,11 +4612,20 @@ bool Save() {
     for(long long i=n+1;i<=before;++i) f.Remove(("tile_choice"+Number(i)).c_str());
     before=Listed(f,"consoles");
     f.Set("consoles",Number((long long)known.size()));
-    // address|seen, then |id|name once its name was read (the name last: no bar is in it).
-    for(size_t i=0;i<known.size();++i)
-        f.Set(("console"+Number((long long)i+1)).c_str(),known[i].address+"|"+Number(known[i].seen)+
-              (known[i].name.empty() ? std::string() : "|"+known[i].id+"|"+known[i].name));
-    for(long long i=(long long)known.size()+1;i<=before;++i) f.Remove(("console"+Number(i)).c_str());
+    // Preserve address|seen[|id|name] for older builds. Bind the extra
+    // digests to the address too in case an older build reorders the list.
+    for(size_t i=0;i<known.size();++i) {
+        const KnownConsole& c=known[i];
+        std::string n=Number((long long)i+1), key="console_identity"+n;
+        f.Set(("console"+n).c_str(),c.address+"|"+Number(c.seen)+
+              (c.name.empty() && c.identity.udn.empty() ? std::string() : "|"+c.identity.udn+"|"+c.name));
+        if(c.identity.serial.empty() && c.identity.adapter.empty()) f.Remove(key.c_str());
+        else f.Set(key.c_str(),c.address+"|"+c.identity.serial+"|"+c.identity.adapter);
+    }
+    for(long long i=(long long)known.size()+1;i<=before;++i) {
+        f.Remove(("console"+Number(i)).c_str());
+        f.Remove(("console_identity"+Number(i)).c_str());
+    }
     SaveParty(f,party);
     SavePartyPresets(f,PartyPresetsNow());
     SaveGuestProfiles(f,GuestProfilesNow());
@@ -4615,6 +4661,13 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
 
 // The settings file's values over the command line's. The window kept extra
 // command-line options in "options"; they come first, so the other keys win.
+// An install id for the statistics: 32 lower-case hex digits (stats::NewInstall).
+bool GoodInstall(const std::string& id) {
+    if(id.size()!=32) return false;
+    for(size_t i=0;i<id.size();++i) if(!((id[i]>='0' && id[i]<='9') || (id[i]>='a' && id[i]<='f'))) return false;
+    return true;
+}
+
 bool LoadConfig(Options& o) {
     config::File f;
     if(!f.Load(o.configPath)) return false;
@@ -4684,6 +4737,8 @@ bool LoadConfig(Options& o) {
     // user): settings restored from another computer don't sync as that one.
     o.syncUrl=f.Get("sync_url"); o.syncName=f.Get("sync_name"); o.syncKey.clear(); o.syncId.clear();
     if(!f.Get("sync_key").empty() && config::Unprotect(f.Get("sync_key"),password) && !o.syncUrl.empty()) { o.syncKey=password; o.syncId=f.Get("sync_id"); }
+    if(f.Get("stats_share")=="yes" || f.Get("stats_share")=="no") o.statsShare=f.Get("stats_share");
+    o.statsId=o.statsShare=="yes" && GoodInstall(f.Get("stats_id")) ? f.Get("stats_id") : std::string();
     if(f.Has("aurora_web_port")) o.auroraWebPort=std::max(1,std::min(65535,int(f.Number("aurora_web_port",o.auroraWebPort))));
     o.followAddress=Flag(f,"follow_address",o.followAddress);
     o.keepAwake=Flag(f,"keep_awake",o.keepAwake);
@@ -4757,9 +4812,19 @@ bool LoadConfig(Options& o) {
         std::string value=f.Get(("console"+Number(i)).c_str());
         size_t bar=value.find('|');
         if(bar==std::string::npos || !bar) continue;
-        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), std::string()};
+        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), consoleid::Identity()};
         size_t idAt=value.find('|',bar+1), nameAt=idAt==std::string::npos ? idAt : value.find('|',idAt+1);
-        if(nameAt!=std::string::npos) { c.id=value.substr(idAt+1,nameAt-idAt-1); c.name=value.substr(nameAt+1); }
+        if(nameAt!=std::string::npos) {
+            c.identity.Media(Lower(value.substr(idAt+1,nameAt-idAt-1)),"");
+            c.name=value.substr(nameAt+1);
+        }
+        std::string extra=f.Get(("console_identity"+Number(i)).c_str());
+        size_t split=extra.find('|',bar+1);
+        if(split!=std::string::npos && extra.substr(0,bar+1)==c.address+"|") {
+            std::string serial=extra.substr(bar+1,split-bar-1), adapter=extra.substr(split+1);
+            if(consoleid::Digest(serial,64)) c.identity.serial=serial;
+            if(consoleid::Digest(adapter,16)) c.identity.adapter=adapter;
+        }
         known.push_back(c);
     }
     // The LAN party: its consoles are addresses (a file made by hand could have anything).
@@ -6361,7 +6426,7 @@ std::vector<ConsoleUpdates> UpdatesOf(const std::vector<std::string>& only) {
         for(size_t i=0;i<consoles.size();++i) {
             const Console& c=*consoles[i];
             if(only.empty() ? i!=k : only[k]!=c.text) continue;
-            if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+            if(only.empty() && c.Forgotten()) continue;
             ConsoleUpdates u;
             u.address=c.text; u.read=c.titleUpdatesRead!=0; u.readAt=c.titleUpdatesRead; u.error=c.titleUpdatesError; u.updates=c.titleUpdates;
             out.push_back(u);
@@ -6558,6 +6623,7 @@ void State(web::Reply& out) {
     j.Set("restartAurora",o.restartAurora).Set("auroraWebUser",o.auroraWebUser).Set("auroraWebPasswordSet",!o.auroraWebPassword.empty());
     j.Set("auroraWebPort",o.auroraWebPort).Set("followAddress",o.followAddress).Set("keepAwake",o.keepAwake).Set("autoOffMinutes",o.autoOffMinutes);
     j.Set("showName",o.showName).Set("tidyAurora",o.tidyAurora).Set("pluginSet",o.pluginSet).Set("pluginKit",o.pluginKit);
+    j.Set("statsShare",o.statsShare).Set("statsOn",!o.statsUrl.empty());
 #ifdef _WIN32
     if(InTray) j.Set("startWithWindows",StartsWithWindows());
 #endif
@@ -6600,11 +6666,11 @@ void State(web::Reply& out) {
             Console& c=*consoles[i];
             total+=c.sent;
             rate+=c.RateAt(last);
+            if(c.Forgotten()) continue;
             long long at=c.seenAt;
-            if(c.hiddenAt!=-2 && at<=c.hiddenAt && !c.connections) continue;  // Forgotten.
             // Its own name, or as last read (the settings file's).
-            std::string name=c.name, id=c.id;
-            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) { name=known[k].name; id=known[k].id; }
+            std::string name=c.name, id=c.identity.udn;
+            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) name=known[k].name;
             j.Open('{').Set("address",c.text).Set("name",name).Set("id",id).Set("connections",c.connections.load()).Set("sent",(unsigned long long)c.sent.load());
             j.Set("ftp",c.ftp.load()).Set("synced",c.synced.load()).Set("mounted",config::ToUtf8(WithoutIso(c.mounted))).Set("push",c.push.load());
             if(c.pushTotal) j.Key("pushing").Open('{').Set("done",c.pushDone.load()).Set("total",c.pushTotal.load()).Close('}');
@@ -6628,7 +6694,7 @@ void State(web::Reply& out) {
         bool listed=false;
         for(size_t i=0;i<consoles.size() && !listed;++i) listed=known[k].address==consoles[i]->text;
         if(listed) continue;
-        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].id).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
+        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].identity.udn).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
         j.Set("playing",false).Set("inAurora",false).Set("ping",-1).Set("answers",false).Set("offline",false).Set("answered",0LL);
         j.Set("push",o.xboxes.empty() || std::find(o.xboxes.begin(),o.xboxes.end(),inet_addr(known[k].address.c_str()))!=o.xboxes.end());
         j.Set("seen",known[k].seen).Key("rate").Open('[').Close(']').Key("events").Open('[').Close(']');
@@ -7489,7 +7555,11 @@ std::string PluginServerOnConsole(FtpClient& ftp, const std::string& folder, std
 // but not now, no NetISO server answers there, and this computer reaches the
 // console from an address on the console's own network (not Docker's). The
 // plugins read the file as the console starts, so it needs a restart then.
+std::string BuiltInPluginSha();
 const double FollowQuietSeconds = 600;
+// server= in the example NetDisc360.ini released with the plugin
+// (store/NetDisc360.ini): a placeholder, not a server.
+const char ExampleServer[]="192.168.1.1";
 void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options& o) {
     long long seen=console.seenAt;
     if(console.connections>0 || (seen>=0 && Now()*1000-seen<FollowQuietSeconds*1000)) return;
@@ -7543,6 +7613,9 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         DWORD before=inet_addr(old.c_str());
         bool had;
         { std::lock_guard<std::mutex> hold(SettingsLock); had=std::find(OwnAddresses.begin(),OwnAddresses.end(),old)!=OwnAddresses.end(); }
+        // The example NetDisc360.ini on the release names ExampleServer
+        // until it's filled in: it gets this computer's address the same way.
+        if(old==ExampleServer) had=true;
         if(old==now || before==INADDR_NONE || !before || !had || std::find(current.begin(),current.end(),old)!=current.end()) continue;
         IsvrClient probe(3);
         if(probe.Connect(before,o.port,3) && probe.Ping()) {
@@ -7552,7 +7625,8 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         }
         std::string fixed=text.substr(0,at)+now+text.substr(stop);
         if(!StoreChecked(ftp,path,fixed)) { XboxLog(console,"couldn't write %s: %s",path.c_str(),ftp.Error()); return; }
-        XboxLog(console,"its %s (%s) named %s, this computer's address before; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),now);
+        XboxLog(console,"its %s (%s) named %s, %s; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),
+                old==ExampleServer ? "the example address it came with" : "this computer's address before",now);
         XboxEvent(console,EventWarning,std::string("Restart the Xbox: it looks for this PC at its new address, ")+now);
 #ifdef _WIN32
         if(InTray) Notify("Restart your Xbox",std::string("This PC's address changed to ")+now+". "+console.text+" was told; restart the Xbox so it finds the games again.","#consoles");
@@ -7671,7 +7745,11 @@ void CheckConsole(const web::Value& body, web::Reply& out) {
         bool found=!path.empty() && ftp.Retrieve(path.c_str(),data,16<<20);
         if(!found && !ftp.Missing()) ftp.Close();
         j.Set("found",found);
-        if(found) j.Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        if(found) j.Set("size",(long long)data.size()).Set("sha256",sha);
+        // NetDisc360.xex: whether it is the one this server carries (its
+        // version, since releases ship the plugin only inside a 7z now).
+        if(found && !strcmp(kind,"tiles")) j.Set("sameAsServer",sha==BuiltInPluginSha());
         // NetDisc360.xex's own drive: the server it connects to, found where
         // the plugin looks (plugin/main.cpp, PluginServer).
         if(found && !strcmp(kind,"tiles")) {
@@ -8280,6 +8358,168 @@ void SyncApi(const std::string& what, const web::Value& v, web::Reply& out) {
     web::Json j;
     j.Open('{').Set("ok",true);
     SyncJson(j,Current());
+    j.Close('}');
+    out.body=j.Text();
+}
+
+// Anonymous usage statistics (stats.h) -------------------------------------------
+
+// Seconds after the start before the first report (--stats-delay for the
+// tests), then one a day; one that failed is tried again an hour later.
+double StatsDelay = 600;
+const double StatsEvery = 86400, StatsRetry = 3600;
+std::mutex StatsStateLock;
+struct StatsState {
+    long long last, lastOk;  // Unix times of the last report tried and the last one that went.
+    std::string error;       // Why the last one didn't go ("" if it did).
+    std::string everyone;    // Everyone's totals, as the Worker gave them, and when (Now()).
+    double everyoneAt;
+    StatsState() : last(0), lastOk(0), everyoneAt(-1e9) {}
+} StatsNow;
+std::atomic<bool> StatsAsked(false);
+
+// Prefer current evidence at an address. A saved console may not have
+// reconnected since startup, and a new one may not have been saved yet.
+long long StatsConsoleCount() {
+    consoleid::Endpoints endpoints;
+    {
+        std::lock_guard<std::mutex> hold(SettingsLock);
+        for(const auto& c:Known) endpoints[c.address]=c.identity;
+    }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        for(size_t i=0;i<Consoles.size();++i) {
+            const Console& c=*Consoles[i];
+            if(c.Forgotten()) endpoints.erase(c.text);
+            else endpoints[c.text]=c.identity;
+        }
+    }
+    return consoleid::Count(endpoints);
+}
+
+// The report as it would be sent now (with the install id o has, or a
+// stand-in for the preview before there is one).
+std::string StatsReport(const Options& o) {
+    stats::Facts f;
+    f.install=o.statsId.empty() ? std::string(32,'0') : o.statsId;
+    f.version=NETDISC_VERSION;
+    f.system=stats::System(InDocker);
+    {
+        std::lock_guard<std::mutex> hold(GamesListLock);
+        f.games=(long long)GamesList.size();
+        for(size_t i=0;i<GamesList.size();++i) {
+            const IsoFile& g=GamesList[i];
+            if(g.xbe) ++f.xbox1;
+            if(g.kind==DiscIso) ++f.iso; else if(g.kind==DiscCso) ++f.compressed; else if(g.kind==DiscGod) ++f.god; else ++f.extracted;
+        }
+    }
+    f.consoles=StatsConsoleCount();
+    {
+        double seconds=0;
+        std::lock_guard<std::mutex> hold(PlaysLock);
+        for(std::map<std::string,Played>::const_iterator p=Plays.begin();p!=Plays.end();++p) seconds+=p->second.seconds;
+        f.hoursPlayed=(long long)(seconds/3600);
+    }
+    f.tileMode=o.tileMode;
+    // Which features are on (the Worker knows exactly these names).
+    const std::pair<const char*,bool> features[]={
+        std::make_pair("tray",InTray), std::make_pair("password",!web::PasswordHash().empty()), std::make_pair("otherDevices",o.webLan || o.webAddress!="127.0.0.1"),
+        std::make_pair("sync",!o.syncKey.empty()), std::make_pair("saveBackups",o.saveBackup), std::make_pair("savesFollow",o.saveBackup && o.saveFollow),
+        std::make_pair("tuAuto",o.tuAuto), std::make_pair("updateCheck",o.updateCheck), std::make_pair("updateAuto",o.updateAuto),
+        std::make_pair("auroraScripts",o.auroraScripts), std::make_pair("tidyAurora",o.tidyAurora), std::make_pair("autoOff",o.autoOffMinutes>0),
+        std::make_pair("showName",o.showName), std::make_pair("skipInstalled",o.skipInstalled), std::make_pair("wake",o.wake),
+    };
+    for(size_t i=0;i<sizeof(features)/sizeof(features[0]);++i) if(features[i].second) f.features.push_back(features[i].first);
+    return stats::Report(f);
+}
+
+void StatsLoop() {
+    double next=Now()+StatsDelay;
+    for(int tick=0;;++tick) {
+        Sleep(1000);
+        if(tick%60==0) stats::Keep();
+        if(!StatsAsked && Now()<next) continue;
+        StatsAsked=false;
+        Options o=Current();
+        if(o.statsShare!="yes" || o.statsId.empty() || o.statsUrl.empty()) { next=Now()+StatsRetry; continue; }
+        stats::Keep();
+        std::string error;
+        bool sent=stats::Send(o.statsUrl,StatsReport(o),error);
+        next=Now()+(sent ? StatsEvery : StatsRetry);
+        std::lock_guard<std::mutex> hold(StatsStateLock);
+        bool told=!StatsNow.error.empty();
+        StatsNow.last=(long long)time(NULL);
+        if(sent) StatsNow.lastOk=StatsNow.last;
+        StatsNow.error=sent ? std::string() : error;
+        if(!sent && !told) Log("Statistics: %s (tried again in an hour).",error.c_str());
+    }
+}
+
+void StatsJson(web::Json& j, const Options& o) {
+    std::string report=StatsReport(o);
+    std::lock_guard<std::mutex> hold(StatsStateLock);
+    j.Set("share",o.statsShare).Set("asked",!o.statsShare.empty()).Set("on",!o.statsUrl.empty()).Set("url",o.statsUrl);
+    j.Key("report").Raw(report);
+    j.Set("last",StatsNow.last).Set("lastOk",StatsNow.lastOk).Set("error",StatsNow.error);
+    j.Key("here").Open('{').Set("streamed",stats::Streamed()).Set("gameStarts",stats::Starts()).Set("since",stats::Since()).Close('}');
+}
+
+// The dashboard's Statistics: GET /api/stats (what's sent and what's kept
+// here), GET /api/stats/everyone (the Worker's totals, kept 10 minutes) and
+// POST /api/stats {share: true or false}.
+void StatsApi(const std::string& method, const std::string& what, const web::Value& v, web::Reply& out) {
+    Options o=Current();
+    if(method=="GET" && what=="everyone") {
+        if(o.statsUrl.empty()) { out.Error(400,"This NetDisc360 has no statistics address."); return; }
+        std::string body, error;
+        {
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            if(Now()-StatsNow.everyoneAt<600) body=StatsNow.everyone;
+        }
+        if(body.empty()) {
+            if(!stats::Everyone(o.statsUrl,body,error)) { out.Error(502,error); return; }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.everyone=body; StatsNow.everyoneAt=Now();
+        }
+        out.body=body;
+        return;
+    }
+    if(method=="POST" && what.empty()) {
+        bool share=false;
+        if(!Bool(v,"share",share)) { out.Error(400,"Send share: true or false."); return; }
+        if(o.configPath.empty()) { out.Error(400,"The settings aren't kept in a file (start NetDisc360 with --config), so the choice couldn't be kept."); return; }
+        std::string dropped;
+        {
+            std::lock_guard<std::mutex> hold(SettingsLock);
+            if(share) {
+                if(Settings.statsId.empty()) Settings.statsId=stats::NewInstall();
+                Settings.statsShare="yes";
+            } else {
+                dropped=Settings.statsId;
+                Settings.statsShare="no"; Settings.statsId.clear();
+            }
+        }
+        Save();
+        if(share && o.statsShare!="yes") {
+            Log("Statistics: you chose to share anonymous statistics (Settings, Statistics shows what is sent).");
+            StatsAsked=true;
+        } else if(!share && o.statsShare!="no") {
+            Log("Statistics: you chose not to share anonymous statistics; nothing is sent.");
+            // What this install sent before is taken out of everyone's totals.
+            if(!dropped.empty() && !o.statsUrl.empty()) {
+                std::string url=o.statsUrl;
+                std::thread([url,dropped]() {
+                    std::string error;
+                    if(!stats::Forget(url,dropped,error)) Log("Statistics: this install's numbers couldn't be removed: %s",error.c_str());
+                }).detach();
+            }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.last=StatsNow.lastOk=0; StatsNow.error.clear();
+        }
+    } else if(!(method=="GET" && what.empty())) { out.Error(404,"Not here."); return; }
+    web::Json j;
+    j.Open('{').Set("ok",true);
+    StatsJson(j,Current());
     j.Close('}');
     out.body=j.Text();
 }
@@ -12659,7 +12899,7 @@ std::string PartyText(unsigned long long version, const std::string& address) {
             std::string state;
             {
                 std::lock_guard<std::mutex> hold(ConsoleLock);
-                if(c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(c.Forgotten()) continue;
                 state=c.offline ? "off" : c.connections>0 && !c.mounted.empty() && !c.inAurora ? "game" : c.answers || c.connections>0 ? "aurora" : "off";
             }
             if(ShowsWheel(c.text)) state="wheel";
@@ -14479,7 +14719,7 @@ void SystemLinkList(web::Reply& out) {
             for(size_t i=0;i<consoles.size();++i) {
                 const Console& c=*consoles[i];
                 if(only.empty() ? i!=k : only[k]!=c.text) continue;
-                if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(only.empty() && c.Forgotten()) continue;
                 std::set<DWORD> has;
                 for(std::map<DWORD,std::vector<std::string> >::const_iterator t=listed.begin();t!=listed.end();++t)
                     for(size_t n=0;n<t->second.size();++n) if(c.tiles.count(t->second[n])) has.insert(t->first);
@@ -14690,6 +14930,11 @@ const char LinkOffDone[] = "link-off.txt";
 const double HealthRestartQuietSeconds = 45;  // Nothing goes to a console while Aurora starts (COD hung once).
 
 bool PluginFileGood() { return !PluginFile.empty() && health::XexBase(PluginFile.data(),PluginFile.size())==health::PluginBase; }
+// The SHA-256 of that NetDisc360.xex, empty if there's none.
+std::string BuiltInPluginSha() {
+    static std::string sha=PluginFile.empty() ? std::string() : web::Sha256Hex(std::string(PluginFile.begin(),PluginFile.end()));
+    return sha;
+}
 
 // A DashLaunch path for an FTP one: /Usb0/NetDisc360.xex is Usb:\NetDisc360.xex,
 // /Hdd1/Plugins/NetDisc360.xex Hdd:\Plugins\NetDisc360.xex (see FtpPath).
@@ -14867,8 +15112,11 @@ void HealthOf(DWORD address, web::Json& j) {
         std::vector<unsigned char> data;
         bool found=ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),data,16<<20);
         DWORD base=found ? health::XexBase(data.data(),data.size()) : 0;
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        bool compare=ownDrive && found && base==health::PluginBase && PluginFileGood();
         j.Set("found",found);
-        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",sha);
+        if(compare) j.Set("serverSha256",BuiltInPluginSha()).Set("sameAsServer",sha==BuiltInPluginSha());
         std::string from, server=found ? PluginServerOnConsole(ftp,folder,from) : std::string();
         // This computer: one of its addresses, or the one the console reaches it at.
         char reached[16]; AddressText(ftp.LocalAddress(),reached,sizeof(reached));
@@ -14880,6 +15128,7 @@ void HealthOf(DWORD address, web::Json& j) {
         if(!found) add("plugin-missing","bad",PluginFileGood() ? "plugin-put" : NULL);
         else if(base!=health::PluginBase) add("plugin-base","bad",PluginFileGood() ? "plugin-put" : NULL);
         else add("plugin-base","good",NULL);
+        if(compare && sha!=BuiltInPluginSha()) add("plugin-different","warn","plugin-update");
         if(xbdm) add(m ? "loaded" : "not-loaded",m ? "good" : "bad",NULL);
         if(found) add(here ? "server" : "server-other",here ? "good" : ownDrive && !(netiso && netiso->first<drive->first) ? "bad" : "warn",here ? NULL : "server");
     }
@@ -14967,8 +15216,8 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     DWORD address;
     if(!Text(body,"address",text) || (address=inet_addr(text.c_str()))==INADDR_NONE || !address) { error="Send the console's IPv4 address, like 192.168.1.30."; return false; }
     Text(body,"fix",fix);
-    static const char* const fixes[]={"plugin-add","plugin-put","server","netiso-off","link-off"};
-    if(std::find_if(fixes,fixes+5,[&](const char* f) { return fix==f; })==fixes+5) { error="Send fix plugin-add, plugin-put, server, netiso-off or link-off."; return false; }
+    static const std::set<std::string> fixes={"plugin-add","plugin-put","plugin-update","server","netiso-off","link-off"};
+    if(!fixes.count(fix)) { error="Send fix plugin-add, plugin-put, plugin-update, server, netiso-off or link-off."; return false; }
     Options o=Current();
     Console* known=ConsoleIfKnown(address);
     if(known) {
@@ -14999,7 +15248,7 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     std::string kept;
     auto readIni=[&]() -> bool { if(!ftp.Retrieve(ini.path.c_str(),iniData,256<<10)) { error=std::string("Couldn't read ")+ini.path+": "+ftp.Error(); return false; } return true; };
     auto keep=[&](const std::string& path, const std::vector<unsigned char>& data) -> bool {
-        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text,path.c_str(),config::FromUtf8(kept).c_str()); return true; }
+        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text.c_str(),path.c_str(),config::FromUtf8(kept).c_str()); return true; }
         error="Couldn't keep a copy of "+path+" first, so it wasn't changed.";
         return false;
     };
@@ -15041,13 +15290,31 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(!StoreChecked(ftp,ini.path,health::SetPlugin(std::string(iniData.begin(),iniData.end()),free,line))) { error="Couldn't write "+ini.path+": "+ftp.Error(); return false; }
         note=(put ? "Put NetDisc360.xex in "+line+" and added" : "Added "+line)+" to launch.ini as plugin "+std::to_string(free)+", and "+server+" names this computer ("+here+")."+restart;
     }
-    else if(fix=="plugin-put") {
+    else if(fix=="plugin-put" || fix=="plugin-update") {
         if(!drive) { error="launch.ini loads no NetDisc360.xex."; return false; }
         if(!PluginFileGood()) { error="This server has no NetDisc360.xex built in to put there. Get it from NetDisc360's release on GitHub."; return false; }
         std::string path=FtpPath(drive->second);
-        if(ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),old,16<<20) && !keep(path,old)) return false;
+        // The console or the server may have changed since Health checked it.
+        // Only replace the exact pair of files the user confirmed.
+        if(fix=="plugin-update" || ListedFile(ftp,path,listings)) {
+            if(!ftp.Retrieve(path.c_str(),old,16<<20)) { error="Couldn't read "+path+" for backup. Check the console again."; return false; }
+            if(fix=="plugin-update") {
+                std::string before, after;
+                if(!Text(body,"sha256",before) || !Text(body,"serverSha256",after) ||
+                   before!=web::Sha256Hex(std::string(old.begin(),old.end())) || after!=BuiltInPluginSha() ||
+                   before==after || Lower(path.substr(path.rfind('/')+1)).find("netdisc360")==std::string::npos) {
+                    error="The plugin changed. Check the console again before updating.";
+                    return false;
+                }
+            }
+            if(!keep(path,old)) return false;
+        }
         EnsureFolder(ftp,path.substr(0,path.rfind('/')));
-        if(!StoreBytes(ftp,path,PluginFile)) { error="Couldn't write "+path+": "+ftp.Error(); return false; }
+        if(!StoreBytes(ftp,path,PluginFile)) {
+            error="Couldn't write and verify "+path+".";
+            if(!old.empty()) error+=StoreBytes(ftp,path,old) ? " Restored the previous plugin." : " Restore the backup at "+kept+" before restarting the Xbox.";
+            return false;
+        }
         note="Put this server's NetDisc360.xex (at 0x91C00000) in "+drive->second+"."+restart;
     }
     else if(fix=="server") {
@@ -15076,17 +15343,17 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(ListedFile(ftp,done,listings)) ftp.Delete(done.c_str());
         for(size_t at=1;(at=std::string(LinkOffScriptPath).find('/',at))!=std::string::npos;++at) EnsureFolder(ftp,o.aurora+std::string(LinkOffScriptPath).substr(0,at));
         if(!StoreChecked(ftp,script,LinkOffScript(done))) { error="Couldn't write "+script+": "+ftp.Error(); return false; }
-        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text,script.c_str());
+        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text.c_str(),script.c_str());
         ftp.Close();
         AuroraWeb aurora(address,o.auroraWebPort,o.auroraWebUser,o.auroraWebPassword,5);
         if(o.restartAurora && aurora.RestartAurora()) {
             { std::lock_guard<std::mutex> hold(HealthLock); HealthRestartedAt[address]=(long long)(Now()*1000); }
-            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text);
+            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text.c_str());
             note="Aurora restarts now and turns LiNK off as it starts. Then restart the Xbox, so Nova starts without it.";
         } else note="Aurora turns LiNK off the next time it starts. Restart Aurora, then the Xbox, so Nova starts without it.";
         return true;
     }
-    Log("Xbox %s: %s",text,note.c_str());
+    Log("Xbox %s: %s",text.c_str(),note.c_str());
     return true;
 }
 
@@ -15348,6 +15615,7 @@ void Api(const web::Request& r, web::Reply& out) {
         else if(SavesFolder(o).empty() || !saves::Named(name) || !config::RemoveFile(SavePath(o,name))) out.Error(404,"That save backup isn't there any more.");
         else { Log("Deleted the save backup %s.",name.c_str()); out.body="{\"ok\":true}"; }
     } else if(r.method=="POST" && !r.path.compare(0,10,"/api/sync/")) SyncApi(r.path.substr(10),body,out);
+    else if(r.path=="/api/stats" || !r.path.compare(0,11,"/api/stats/")) StatsApi(r.method,r.path.size()>11 ? r.path.substr(11) : std::string(),body,out);
     else if(r.method=="GET" && r.path=="/api/update") UpdateInfo(out);
     else if(r.method=="POST" && r.path=="/api/update/check") {
         if(!ChecksUpdates(Current())) out.Error(400,"The dashboard checks for updates itself here.");
@@ -15372,12 +15640,13 @@ void Api(const web::Request& r, web::Reply& out) {
         std::string address;
         Text(body,"address",address);
         {
-            std::lock_guard<std::mutex> hold(SettingsLock);
-            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
-        }
-        {
             std::lock_guard<std::mutex> hold(ConsoleLock);
-            for(size_t i=0;i<Consoles.size();++i) if(address==Consoles[i]->text) Consoles[i]->hiddenAt=Consoles[i]->seenAt;
+            std::lock_guard<std::mutex> settings(SettingsLock);
+            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
+            for(auto c:Consoles) if(address==c->text) {
+                c->hiddenAt=c->seenAt;
+                if(!c->connections) { c->identity=consoleid::Identity(); c->nameAt=0; }
+            }
         }
         Save();
         out.body="{\"ok\":true}";
@@ -15496,7 +15765,7 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         const std::string& a=args[i];
         bool hasValue=i+1<args.size();
         if(fromFile && (a=="-h" || a=="--help" || a=="/?" || a=="--push-once" || a=="--config" || a=="--releases" ||
-                        a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
+                        a=="--stats-url" || a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
         if(a=="-h" || a=="--help" || a=="/?") { Usage(); exit(0); }
         else if(a=="-r" || a=="-b") {}
         else if(a=="-v") o.verbose=true;
@@ -15524,6 +15793,8 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         else if(hasValue && a=="--xbdm-port") o.xbdmPort=atoi(args[++i].c_str());
         else if(hasValue && a=="--name-port") o.namePort=atoi(args[++i].c_str());  // For the tests.
         else if(hasValue && a=="--xboxunity") o.xboxUnity=args[++i];
+        else if(hasValue && a=="--stats-url") o.statsUrl=args[++i];  // For the tests ("" for none).
+        else if(hasValue && a=="--stats-delay") StatsDelay=std::max(0.0,atof(args[++i].c_str()));  // For the tests.
         else if(hasValue && a=="--xbox-images") o.xboxImages=args[++i];
         else if(hasValue && a=="--lookup-seconds") tu::LookupSeconds=std::max(1,atoi(args[++i].c_str()));  // For the tests.
         else if(hasValue && a=="--port") o.port=atoi(args[++i].c_str());
@@ -15591,6 +15862,13 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
     // Without a settings file nothing the wizard sets would be kept.
     if(o.configPath.empty()) o.wizardDone=true;
     if(o.folders.empty() && o.configPath.empty()) o.folders.push_back(".");
+    // Docker's NETDISC_STATS=yes or no answers the statistics question
+    // before it's asked; a choice made on the dashboard wins after that.
+    if(const char* share=getenv("NETDISC_STATS")) {
+        if(o.statsShare.empty() && (!strcmp(share,"yes") || !strcmp(share,"no"))) o.statsShare=share;
+    }
+    if(o.statsShare=="yes" && o.statsId.empty()) o.statsId=stats::NewInstall();
+    stats::Open(o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"stats.ini");
     if(const char* password=getenv("NETDISC_WEB_PASSWORD")) {
         if(*password) { web::SetPasswordHash(web::HashPassword(password)); PasswordFixed=true; }
     }
@@ -15718,6 +15996,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 #endif
     std::thread(BackupLoop).detach();
     std::thread(SyncLoop).detach();
+    std::thread(StatsLoop).detach();
     std::thread(SaveLoop).detach();
     std::thread(UpdateLoop).detach();
     std::thread(TuAutoLoop).detach();
@@ -15727,6 +16006,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 
 void ServerStopping() {
     Options o=Current();
+    stats::Keep();
     std::vector<Console*> consoles=AllConsoles();
     for(size_t i=0;i<consoles.size();++i) PlayEnded(*consoles[i]);
     std::shared_ptr<std::atomic<int> > left(new std::atomic<int>(0));

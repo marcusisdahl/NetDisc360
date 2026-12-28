@@ -39,6 +39,7 @@
 // The worker is a system thread without the CRT's per-thread data, so
 // nothing it runs formats with the CRT (no sprintf): see Format.
 #include "disc.h"
+#include "identity.h"
 #include <ppcintrinsics.h>
 #include <string.h>
 #include <stdarg.h>
@@ -51,6 +52,7 @@ extern "C" LONG __stdcall XexGetModuleHandle(const char* name,HANDLE* module);
 extern "C" LONG __stdcall XexGetProcedureAddress(HANDLE module,DWORD ordinal,void** address);
 extern "C" LONG __stdcall ExCreateThread(HANDLE* handle,DWORD stackSize,DWORD* threadId,void* apiStartup,LPTHREAD_START_ROUTINE start,void* parameter,DWORD flags);
 extern "C" BOOLEAN __stdcall MmIsAddressValid(void* address);
+extern "C" DWORD __stdcall NetDll_XNetGetTitleXnAddr(DWORD caller,XNADDR* address);
 
 namespace {
 
@@ -393,9 +395,9 @@ static bool ReceiveAll(BYTE* data,DWORD length) {
 static void Put32(BYTE* at,DWORD value) { at[0]=BYTE(value>>24); at[1]=BYTE(value>>16); at[2]=BYTE(value>>8); at[3]=BYTE(value); }
 static DWORD Get32(const BYTE* at) { return DWORD(at[0])<<24|DWORD(at[1])<<16|DWORD(at[2])<<8|at[3]; }
 enum { Ping=0, GetIsoSize=1, ReadData=3, MountIso=5, Header=20 };
-static void Request(BYTE* at,int command,U64 offset,DWORD length) {
+static void Request(BYTE* at,int command,U64 offset,DWORD length,DWORD index=0) {
     at[0]='I'; at[1]='S'; at[2]='V'; at[3]='R';
-    at[4]=BYTE(command>>8); at[5]=BYTE(command); at[6]=0; at[7]=0;
+    at[4]=BYTE(command>>8); at[5]=BYTE(command); at[6]=BYTE(index>>8); at[7]=BYTE(index);
     Put32(at+8,DWORD(offset>>32)); Put32(at+12,DWORD(offset)); Put32(at+16,length);
 }
 static bool Ask(int command,BYTE* reply,DWORD replyLength) {
@@ -409,6 +411,30 @@ static bool AskMount(const char* name,DWORD length,BYTE* reply) {
     if(length>=netdisc::NameBytes) return false;
     Request(message,MountIso,0,length); memcpy(message+Header,name,length);
     return SendAll(message,Header+length) && ReceiveAll(reply,4);
+}
+// The drive runs on a system thread, outside the current title's XNet.
+// If XNet is still acquiring an address, try again on an idle ping.
+static bool IdentityChecked=false;
+static bool PingServer() {
+    BYTE reply[8];
+    U64 token=0;
+    if(!IdentityChecked) {
+        XNADDR own={0};
+        DWORD status=NetDll_XNetGetTitleXnAddr(SystemCaller,&own);
+        token=AdapterToken(status,own);
+    }
+    if(token) {
+        BYTE request[Header];
+        Request(request,Ping,consoleping::Version,0,consoleping::Probe);
+        if(!SendAll(request,Header) || !ReceiveAll(reply,8)) return false;
+        if(!memcmp(reply,consoleping::Accept,8)) {
+            Request(request,Ping,token,0,consoleping::Adapter);
+            if(!SendAll(request,Header) || !ReceiveAll(reply,8)) return false;
+        }
+        IdentityChecked=true;
+    } else if(!Ask(Ping,reply,8)) return false;
+    if(memcmp(reply,"ISVRokOK",8)) { Disconnect("it isn't a NetISO server"); return false; }
+    return true;
 }
 static bool Connect() {
     Disconnect(NULL);
@@ -429,9 +455,8 @@ static bool Connect() {
     to.sin_family=AF_INET; to.sin_port=htons(u_short(ServerPort)); to.sin_addr.s_addr=ServerAddress;
     if(K.connect(SystemCaller,Socket,(const sockaddr*)&to,sizeof(to)) && DWORD(K.WSAGetLastError())!=WouldBlock) { Disconnect(NULL); return false; }
     if(!Ready(true,ConnectSeconds)) { Disconnect(NULL); return false; }
-    BYTE reply[8];
-    if(!Ask(Ping,reply,8)) return false;
-    if(memcmp(reply,"ISVRokOK",8)) { Disconnect("it isn't a NetISO server"); return false; }
+    IdentityChecked=false;
+    if(!PingServer()) return false;
     InterlockedExchange(&Connected,1);
     return true;
 }
@@ -739,8 +764,7 @@ static bool ToldWaiting=false;
 static void Housekeeping() {
     DWORD now=GetTickCount();
     if(Connected && now-LastTalk>=PingMs) {
-        BYTE reply[8];
-        if(!Ask(Ping,reply,8)) Log("The server at %I stopped answering.",ServerAddress);
+        if(!PingServer()) Log("The server at %I stopped answering.",ServerAddress);
     }
     if(!Connected && ServerAddress && now-LastTry>=(HasDisc() ? RetryMs : IdleRetryMs)) {
         LastTry=now;

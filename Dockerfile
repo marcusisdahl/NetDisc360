@@ -31,22 +31,27 @@ RUN python3 tools/make_web.py
 RUN g++ -std=c++17 -O2 -Wall -pthread -include tests/posix_compat.h -o /netdisc \
         server/main.cpp server/discs.cpp server/discmap.cpp server/xefu.cpp server/ftp.cpp server/web.cpp server/config.cpp \
         server/backup.cpp server/update.cpp server/installed.cpp server/aurora.cpp server/auroradb.cpp server/titleupdates.cpp server/system.cpp server/saves.cpp server/wake.cpp \
-        server/party.cpp server/guests.cpp server/picture.cpp server/systemlink.cpp server/relay.cpp server/users.cpp server/http.cpp server/sync.cpp server/health.cpp \
+        server/party.cpp server/guests.cpp server/picture.cpp server/systemlink.cpp server/relay.cpp server/users.cpp server/http.cpp server/sync.cpp server/stats.cpp server/health.cpp \
         server/compress.cpp server/tasks.cpp server/codecs.cpp \
         shared/library.cpp shared/isvr.cpp
 
 ARG LAUNCHER_URL=https://github.com/marcusisdahl/NetDisc360/releases/latest/download/NetDisc360.exe
-# Tried when LAUNCHER_URL has none: the dev image asks for the dev build's exe
-# first (the dev-launchers pre-release, see RELEASING.md), then the latest
-# release's.
+# Optional fallback for local builds. The published dev image only accepts
+# the files verified by the workflow, never a fallback from a release.
 ARG LAUNCHER_FALLBACK_URL=
+ARG REQUIRE_DEV_BUNDLE=0
 # 1: fail the build without launchers (for the published image).
 ARG REQUIRE_LAUNCHER=0
 COPY docker/launcher/ /launcher/
 RUN fetch() { [ -n "$1" ] && curl -fsSL "$1" -o /tmp/NetDisc360.exe \
          && python3 tools/exe_files.py /tmp/NetDisc360.exe /launcher \
          && [ -f /launcher/default.xex ] && [ -f /launcher/boot.xex ]; }; \
-    if [ -f /launcher/default.xex ] && [ -f /launcher/boot.xex ]; then \
+    if [ "$REQUIRE_DEV_BUNDLE" = 1 ]; then \
+        for file in default.xex boot.xex party/default.xex NetDisc360.xex; do \
+            test -s "/launcher/$file" || { echo "Missing verified dev file: $file"; exit 1; }; \
+        done; \
+        sha256sum /launcher/NetDisc360.xex; \
+    elif [ -f /launcher/default.xex ] && [ -f /launcher/boot.xex ]; then \
         echo "Using the launchers in docker/launcher/."; \
     elif fetch "$LAUNCHER_URL"; then \
         echo "Using the Xbox files in $LAUNCHER_URL."; \
