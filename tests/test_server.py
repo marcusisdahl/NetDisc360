@@ -6486,8 +6486,36 @@ class Dashboard(DashboardTest):
             r, checks = check()
             self.assertEqual(checks["plugin-base"], ("good", ""))
             self.assertEqual(checks["server"], ("good", ""))
+            self.assertTrue(r["drive"]["sameAsServer"])
+            self.assertNotIn("plugin-different", checks)
             self.assertNotIn("netiso-first", checks)
             self.assertEqual(self.call("POST", "/api/health/fix", {"address": "127.0.0.2", "fix": "netiso-off"})[0], 400)
+
+            # A valid XEX at the right base can still be an older dev build.
+            current = os.path.join(xbox, "Usb0", "NetDisc360.xex")
+            previous = plugin_xex(0x91C00000) + b"other build"
+            with open(current, "wb") as f:
+                f.write(previous)
+            r, checks = check()
+            self.assertEqual(checks["plugin-different"], ("warn", "plugin-update"))
+            self.assertFalse(r["drive"]["sameAsServer"])
+            update = {"address": "127.0.0.2", "fix": "plugin-update",
+                      "sha256": r["drive"]["sha256"], "serverSha256": r["drive"]["serverSha256"]}
+            for key in ("sha256", "serverSha256"):
+                self.assertEqual(self.call("POST", "/api/health/fix", dict(update, **{key: "0" * 64}))[0], 400)
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), previous)
+            self.assertIn("NetDisc360.xex", self.json("POST", "/api/health/fix", update)["note"])
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), plugin_xex(0x91C00000))
+            copies = []
+            for filename in os.listdir(kept):
+                if filename.startswith("NetDisc360.xex-"):
+                    with open(os.path.join(kept, filename), "rb") as f:
+                        copies.append(f.read())
+            self.assertIn(previous, copies)
+            self.assertNotIn("plugin-different", check()[1])
+            self.assertEqual(self.call("POST", "/api/health/fix", update)[0], 400)
 
             # LiNK: a script turns it off once as Aurora starts (no Aurora web server here to restart it).
             self.assertIn("the next time it starts", fix("link-off"))

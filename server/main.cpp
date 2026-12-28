@@ -14924,8 +14924,11 @@ void HealthOf(DWORD address, web::Json& j) {
         std::vector<unsigned char> data;
         bool found=ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),data,16<<20);
         DWORD base=found ? health::XexBase(data.data(),data.size()) : 0;
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        bool compare=ownDrive && found && base==health::PluginBase && PluginFileGood();
         j.Set("found",found);
-        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",sha);
+        if(compare) j.Set("serverSha256",BuiltInPluginSha()).Set("sameAsServer",sha==BuiltInPluginSha());
         std::string from, server=found ? PluginServerOnConsole(ftp,folder,from) : std::string();
         // This computer: one of its addresses, or the one the console reaches it at.
         char reached[16]; AddressText(ftp.LocalAddress(),reached,sizeof(reached));
@@ -14937,6 +14940,7 @@ void HealthOf(DWORD address, web::Json& j) {
         if(!found) add("plugin-missing","bad",PluginFileGood() ? "plugin-put" : NULL);
         else if(base!=health::PluginBase) add("plugin-base","bad",PluginFileGood() ? "plugin-put" : NULL);
         else add("plugin-base","good",NULL);
+        if(compare && sha!=BuiltInPluginSha()) add("plugin-different","warn","plugin-update");
         if(xbdm) add(m ? "loaded" : "not-loaded",m ? "good" : "bad",NULL);
         if(found) add(here ? "server" : "server-other",here ? "good" : ownDrive && !(netiso && netiso->first<drive->first) ? "bad" : "warn",here ? NULL : "server");
     }
@@ -15024,8 +15028,8 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     DWORD address;
     if(!Text(body,"address",text) || (address=inet_addr(text.c_str()))==INADDR_NONE || !address) { error="Send the console's IPv4 address, like 192.168.1.30."; return false; }
     Text(body,"fix",fix);
-    static const char* const fixes[]={"plugin-add","plugin-put","server","netiso-off","link-off"};
-    if(std::find_if(fixes,fixes+5,[&](const char* f) { return fix==f; })==fixes+5) { error="Send fix plugin-add, plugin-put, server, netiso-off or link-off."; return false; }
+    static const std::set<std::string> fixes={"plugin-add","plugin-put","plugin-update","server","netiso-off","link-off"};
+    if(!fixes.count(fix)) { error="Send fix plugin-add, plugin-put, plugin-update, server, netiso-off or link-off."; return false; }
     Options o=Current();
     Console* known=ConsoleIfKnown(address);
     if(known) {
@@ -15098,13 +15102,31 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(!StoreChecked(ftp,ini.path,health::SetPlugin(std::string(iniData.begin(),iniData.end()),free,line))) { error="Couldn't write "+ini.path+": "+ftp.Error(); return false; }
         note=(put ? "Put NetDisc360.xex in "+line+" and added" : "Added "+line)+" to launch.ini as plugin "+std::to_string(free)+", and "+server+" names this computer ("+here+")."+restart;
     }
-    else if(fix=="plugin-put") {
+    else if(fix=="plugin-put" || fix=="plugin-update") {
         if(!drive) { error="launch.ini loads no NetDisc360.xex."; return false; }
         if(!PluginFileGood()) { error="This server has no NetDisc360.xex built in to put there. Get it from NetDisc360's release on GitHub."; return false; }
         std::string path=FtpPath(drive->second);
-        if(ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),old,16<<20) && !keep(path,old)) return false;
+        // The console or the server may have changed since Health checked it.
+        // Only replace the exact pair of files the user confirmed.
+        if(fix=="plugin-update" || ListedFile(ftp,path,listings)) {
+            if(!ftp.Retrieve(path.c_str(),old,16<<20)) { error="Couldn't read "+path+" for backup. Check the console again."; return false; }
+            if(fix=="plugin-update") {
+                std::string before, after;
+                if(!Text(body,"sha256",before) || !Text(body,"serverSha256",after) ||
+                   before!=web::Sha256Hex(std::string(old.begin(),old.end())) || after!=BuiltInPluginSha() ||
+                   before==after || Lower(path.substr(path.rfind('/')+1)).find("netdisc360")==std::string::npos) {
+                    error="The plugin changed. Check the console again before updating.";
+                    return false;
+                }
+            }
+            if(!keep(path,old)) return false;
+        }
         EnsureFolder(ftp,path.substr(0,path.rfind('/')));
-        if(!StoreBytes(ftp,path,PluginFile)) { error="Couldn't write "+path+": "+ftp.Error(); return false; }
+        if(!StoreBytes(ftp,path,PluginFile)) {
+            error="Couldn't write and verify "+path+".";
+            if(!old.empty()) error+=StoreBytes(ftp,path,old) ? " Restored the previous plugin." : " Restore the backup at "+kept+" before restarting the Xbox.";
+            return false;
+        }
         note="Put this server's NetDisc360.xex (at 0x91C00000) in "+drive->second+"."+restart;
     }
     else if(fix=="server") {

@@ -5187,6 +5187,7 @@ Pages.users = root => {
 // in the way, LiNK on), with a button for what NetDisc360 can fix. The server
 // finds each as a check {id, tone, fix} (/api/health/check); this words them.
 const HealthFixes = {
+  'plugin-update': ['Update plugin', 'Install this server’s Xbox plugin?', 'NetDisc360 will back up the current file, put its own copy on this Xbox and verify it. Restart the Xbox afterwards.'],
   'plugin-add': ['Add it', 'Add NetDisc360.xex to launch.ini?', 'NetDisc360 keeps a copy of launch.ini on this computer, then adds NetDisc360.xex as a plugin and points its NetDisc360.ini here. Restart the Xbox afterwards.'],
   'plugin-put': ['Put the right one there', 'Replace NetDisc360.xex on the console?', 'NetDisc360 keeps a copy of the console’s file on this computer, then puts its own NetDisc360.xex (loads at 0x91C00000) in its place. Restart the Xbox afterwards.'],
   server: ['Point it here', 'Point NetDisc360.xex to this computer?', 'NetDisc360 keeps a copy of the file on this computer, then sets server= to this computer’s address. Restart the Xbox afterwards.'],
@@ -5212,7 +5213,8 @@ function healthLines(r) {
       : r.pluginFile ? 'It’s the disc drive the games come from. NetDisc360 can put its own copy on the console and add it as plugin ' + r.freeSlot + '.'
       : ['It’s the disc drive the games come from. Get it from NetDisc360’s release, copy it to the console and add it to ', ini, '.']],
     'plugin-missing': [name + ' isn’t where launch.ini says', [h('code', d.path || ''), r.pluginFile ? '. NetDisc360 can put its own copy there.' : '. Copy NetDisc360.xex from the release there.']],
-    'plugin-base': d.base === '91C00000' ? [name + ' loads at 0x91C00000', 'The address every console’s copy has.']
+    'plugin-different': [name + ' differs from this server’s copy', ['Update to match this server, or keep your custom build. SHA-256 on Xbox ', h('code', (d.sha256 || '').slice(0, 12)), ' · Server ', h('code', (d.serverSha256 || '').slice(0, 12))]],
+    'plugin-base': d.base === '91C00000' ? [name + ' loads at 0x91C00000', d.sameAsServer ? 'The file on the Xbox matches this server’s copy.' : 'The address every console’s copy has.']
       : [d.base === '00000000' ? name + ' isn’t an Xbox 360 XEX' : name + ' loads at 0x' + d.base + ', not 0x91C00000',
         [d.base === '91380000' ? 'That’s an older build: some consoles load aac.xex there first, so it never loads. ' : 'It needs to be the same build every console has. ',
           r.pluginFile ? 'NetDisc360 can put its own copy there.' : h('span', h('a', { href: 'https://github.com/marcusisdahl/NetDisc360/releases/latest', target: '_blank', rel: 'noopener noreferrer' }, 'Get the newest'), ' and copy it over ', h('code', d.path || ''), '.')]],
@@ -5253,10 +5255,13 @@ Pages.health = root => {
   const checkAll = () => addresses().forEach(check);
   async function fix(button, address, id) {
     const [, title, what] = HealthFixes[id];
-    if (!await confirmBox(title, what, HealthFixes[id][0], id === 'link-off')) return;
+    const drive = id === 'plugin-update' && results[address].drive;
+    if (!await confirmBox(drive ? 'Update the plugin on ' + address + '?' : title, what, HealthFixes[id][0], id === 'link-off')) return;
     button.disabled = true;
     try {
-      const r = await api('health/fix', { address, fix: id });
+      const request = { address, fix: id };
+      if (drive) Object.assign(request, { sha256: drive.sha256, serverSha256: drive.serverSha256 });
+      const r = await api('health/fix', request);
       toast(r.note);
       // Aurora restarting: nothing goes to it while it loads its plugins.
       setTimeout(() => { if (!gone) check(address); }, id === 'link-off' ? 50000 : 500);

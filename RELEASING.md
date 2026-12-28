@@ -1,11 +1,28 @@
 # Branches
 
-- **`dev`** is where new work goes: every pull request targets `dev`, never `main` directly. Each push to `dev` publishes the Docker image `ghcr.io/marcusisdahl/netdisc360:dev` (and `dev-<commit>`), so it can be tested with `NETDISC_TAG=dev` in `.env` before a release. It uses the dev launchers when there are some (below), else the latest release's.
+- **`dev`** is where new work goes. Target feature pull requests at `dev`. Each push builds `ghcr.io/marcusisdahl/netdisc360:dev` and `dev-<commit>` for testing with `NETDISC_TAG=dev` in `.env`. Publication requires the matching Xbox bundle below.
 - **`main`** is the released code: it only changes when `dev` is merged into it for a release (a pull request from `dev` into `main`, merged with a merge commit so the two stay in step), plus an urgent fix now and then, which is then merged back into `dev`.
 
 # Dev launchers for the dev Docker image
 
-The Xbox launchers can only be built on the PC with the Xbox 360 SDK, so CI can't make them. When a change on `dev` touches the launchers (`launcher/`, `shared/`), build them with `.\build.ps1` and put `build\NetDisc360.exe` on the GitHub pre-release with the tag **`dev-launchers`** (create it once as a pre-release; after that, delete its old `NetDisc360.exe` and attach the new one). The Docker build takes the launchers, the party app and the plugin out of it (`tools/exe_files.py`). The next push to `dev` (or a rerun of the "Docker image" workflow) builds the `dev` image with them. The in-app update and the dashboard ignore that release, as its tag isn't a version.
+The Windows PC with the Xbox 360 SDK builds the plugin, both launchers and
+the party app. Server-only changes reuse the verified bundle. When Xbox
+sources change, including `plugin/`, `shared/`, `launcher/` or `party/`, refresh it.
+
+1. From the clean `dev` commit, run `.\build.ps1` and then
+   `python tools/dev_bundle.py prepare build`. The manifest records the commit,
+   the Xbox build inputs and the SHA-256 of the executable.
+2. Attach `build\NetDisc360.exe` and `build\dev-launchers.json` together to
+   the **`dev-launchers`** GitHub prerelease. Replace the two previous assets.
+   Keep this tag marked as a prerelease. It supplies files for `dev` only.
+3. Push `dev` or rerun its **Docker image** workflow. The workflow verifies the
+   two assets against the Xbox sources in the checkout, extracts all four
+   files and logs the plugin hash. Missing or stale files stop publication,
+   leaving the previous image in place.
+
+On each Xbox, open Aurora with FTP enabled. Run **Health** on the dashboard,
+choose **Update plugin** if offered and confirm the console address. Restart
+that Xbox after the copy finishes.
 
 # Making a release
 
