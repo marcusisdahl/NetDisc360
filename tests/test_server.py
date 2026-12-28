@@ -3313,7 +3313,7 @@ print('lua ok')
         self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 127.0.0.9, this computer's address before; it names 127.0.0.1 now", out)
         with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
             self.assertEqual(f.read(), "; NetDisc360.xex\r\nwait = 90\r\nServer = 127.0.0.1:4323\r\n")
-        # The example NetDisc360.ini from the release's 7z, not filled in yet:
+        # The example NetDisc360.ini from the release, not filled in yet:
         # its placeholder gets this computer's address too.
         with open(os.path.join(ROOT, "store", "NetDisc360.ini"), newline="") as f:
             example = f.read()

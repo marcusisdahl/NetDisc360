@@ -7378,7 +7378,7 @@ std::string PluginServerOnConsole(FtpClient& ftp, const std::string& folder, std
 // console from an address on the console's own network (not Docker's). The
 // plugins read the file as the console starts, so it needs a restart then.
 const double FollowQuietSeconds = 600;
-// server= in the example NetDisc360.ini that comes with the plugin
+// server= in the example NetDisc360.ini released with the plugin
 // (store/NetDisc360.ini): a placeholder, not a server.
 const char ExampleServer[]="192.168.1.1";
 void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options& o) {
@@ -7434,7 +7434,7 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         DWORD before=inet_addr(old.c_str());
         bool had;
         { std::lock_guard<std::mutex> hold(SettingsLock); had=std::find(OwnAddresses.begin(),OwnAddresses.end(),old)!=OwnAddresses.end(); }
-        // The example NetDisc360.ini in the release's 7z names ExampleServer
+        // The example NetDisc360.ini on the release names ExampleServer
         // until it's filled in: it gets this computer's address the same way.
         if(old==ExampleServer) had=true;
         if(old==now || before==INADDR_NONE || !before || !had || std::find(current.begin(),current.end(),old)!=current.end()) continue;
