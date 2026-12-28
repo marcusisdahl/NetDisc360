@@ -8598,6 +8598,34 @@ class Statistics(DashboardTest):
     def reports(self):
         return [json.loads(l[7:]) for l in list(self.seen) if l.startswith("report ")]
 
+    def test_reports_known_consoles_across_restarts(self):
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000\nconsole2=127.0.0.2|1700000000\n")
+
+        def check_count(expected):
+            self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), expected)
+            self.assertEqual(self.json("GET", "/api/stats")["report"]["consoles"], expected)
+
+        self.start()
+        check_count(2)  # Neither console has connected since startup.
+        self.json("POST", "/api/settings", {"xboxes": "127.0.0.1, 127.0.0.3"})
+        check_count(3)  # One also remembered, one new, one still offline.
+        self.restart()
+        check_count(3)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 3)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()[0]))
+
+        self.json("POST", "/api/forget", {"address": "127.0.0.2"})
+        check_count(2)
+        self.json("POST", "/api/forget", {"address": "127.0.0.1"})
+        check_count(1)
+        with contextlib.closing(Client(self.port)) as client:
+            client.ping()
+            check_count(2)  # The forgotten console returned.
+
     def test_sends_nothing_until_asked_then_only_totals(self):
         self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
         self.start()

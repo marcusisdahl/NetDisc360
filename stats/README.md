@@ -32,6 +32,9 @@ Exactly this, which **Settings, Statistics** shows as it is:
   no. It lets the Worker count each install once and compare its reports.
 - `os`: one of `windows-11`, `windows-10`, `windows`, `docker`, `linux`,
   `macos`, `other`.
+- `consoles` counts the consoles known to this install, including those
+  still offline after a restart. NetDisc360 counts each address once locally
+  and sends only the number. A forgotten console counts again if it returns.
 - `kinds`: how many games are ISOs, extracted, Games on Demand, compressed
   and original Xbox games. `hoursPlayed`: all play time on that computer.
   `peakMBps`: the most streamed to all consoles in one second.
