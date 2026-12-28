@@ -26,7 +26,8 @@ DiscImage* OpenCsoImage(const std::string& path, std::string& error);
 // The ISOs in an archive: their names inside it (UTF-8, without folders)
 // and sizes. False with why in error if it can't be read.
 struct ArchiveDisc { std::string name; U64 size; };
-bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error);
+// If supplied, other reports files that would not be kept in a CSO.
+bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error, bool* other=NULL);
 
 // The .7z and .zip files in folder and its subfolders that hold an ISO, and
 // where each ISO's CSO goes (next to the archive; native paths).
@@ -72,9 +73,6 @@ U64 RoomToCompress(U64 imageBytes);
 bool RoomFor(const std::string& output, U64 imageBytes, U64 reserved, std::string& error);
 // A file's size; 0 if it can't be read.
 U64 FileBytes(const std::string& path);
-// Whether the CSO at cso holds a whole disc of imageBytes and, if iso isn't
-// empty, the same disc as that ISO (the start of the disc and each place its
-// file table may be, which a compressed copy always keeps). Why not, in error.
-// Checked before its original is deleted.
-bool CsoHolds(const std::string& cso, U64 imageBytes, const std::string& iso, std::string& error);
+// Compare every used sector with the ISO (entry -1) or archive disc before removal.
+bool CsoHolds(const std::string& cso, const std::string& source, int entry, std::string& error);
 }

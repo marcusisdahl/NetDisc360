@@ -538,6 +538,40 @@ class Compress(ServerTest):
         self.assertTrue(c.mount("Game.iso"))
         self.check_files(c, files)
 
+    def test_remove_requires_disc_images_and_no_uncompressed_extras(self):
+        iso, _ = self.game()
+        self.assertEqual(compress(iso).returncode, 0)
+        self.web = free_port()
+        self.start_on(self.isos, "--web-port", str(self.web))
+        for name in ("Empty.zip", "Notes.zip", "Game.zip"):
+            archive = os.path.join(self.isos, name)
+            with zipfile.ZipFile(archive, "w") as z:
+                if name == "Game.zip":
+                    z.write(iso, "Game.iso")
+                if name != "Empty.zip":
+                    z.writestr("notes.txt", "Keep me")
+            status, _, data = self.call("POST", "/api/compress/remove", {"path": archive})
+            self.assertEqual(status, 400, data)
+            self.assertTrue(os.path.exists(archive))
+
+    def test_remove_compares_game_data_even_if_the_header_and_size_match(self):
+        iso, files = self.game()
+        self.assertEqual(compress(iso).returncode, 0)
+        offset, data = files["default.xex"]
+        with open(iso, "r+b") as f:
+            f.seek(offset + len(data) - 1)
+            f.write(bytes([data[-1] ^ 1]))
+        archive = os.path.join(self.isos, "Game.zip")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(iso, "Game.iso")
+        self.web = free_port()
+        self.start_on(self.isos, "--web-port", str(self.web))
+        for path in (iso, archive):
+            status, _, data = self.call("POST", "/api/compress/remove", {"path": path})
+            self.assertEqual(status, 400, data)
+            self.assertIn(b"different disc", data)
+            self.assertTrue(os.path.exists(path))
+
     def test_an_archive_next_to_its_iso(self):
         # As Marcus had it: the ISO, and the archive it came from, side by side.
         iso, files = self.game("Banjo.iso")

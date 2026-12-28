@@ -6963,7 +6963,8 @@ std::string GameFolderFile(const web::Value& body) {
     bool inside=false;
     for(size_t i=0;i<folders.size() && !inside;++i) inside=Within(path,CleanFolder(folders[i]));
     bool up=path.find("/../")!=std::string::npos || path.find("\\..\\")!=std::string::npos || path.find("\\../")!=std::string::npos || path.find("/..\\")!=std::string::npos;
-    return path.empty() || !inside || up ? std::string() : path;
+    return path.empty() || !inside || up || path.find('\0')!=std::string::npos ||
+           path.find_first_of("*?")!=std::string::npos ? std::string() : path;
 }
 
 bool StartCompress(const web::Value& body, std::string& error) {
@@ -7004,13 +7005,18 @@ bool RemoveOriginal(const web::Value& body, std::string& said, std::string& erro
     if(path.empty()) { error="That file isn't in your game folders."; return false; }
     std::string leaf=path.substr(path.find_last_of("/\\")+1);
     std::vector<std::string> outputs;
-    std::vector<U64> sizes;
+    const std::string original=config::ToUtf8(path);
+    long long size, modified;
+    if(!config::Stamp(original,size,modified)) { error=leaf+" can't be read."; return false; }
     bool iso=path.size()>4 && !_stricmp(path.c_str()+path.size()-4,".iso");
-    if(iso) { outputs.push_back(CsoPathFor(path)); sizes.push_back(FileBytes(path)); }
+    if(iso) outputs.push_back(CsoPathFor(path));
     else if(IsArchiveName(path)) {
         std::vector<ArchiveDisc> discs;
-        if(!ListArchive(path,discs,error)) { error="Can't read "+leaf+": "+error+"."; return false; }
-        for(size_t i=0;i<discs.size();++i) { outputs.push_back(CsoPathFor(path,discs,i)); sizes.push_back(discs[i].size); }
+        bool other=false;
+        if(!ListArchive(path,discs,error,&other)) { error="Can't read "+leaf+": "+error+"."; return false; }
+        if(discs.empty()) { error=leaf+" contains no discs, so it stays."; return false; }
+        if(other) { error=leaf+" also contains files outside the discs, so it stays."; return false; }
+        for(size_t i=0;i<discs.size();++i) outputs.push_back(CsoPathFor(path,discs,i));
     } else { error="Only an ISO or archive with a compressed copy can be deleted here."; return false; }
     {
         std::lock_guard<std::mutex> hold(CompressLock);
@@ -7022,12 +7028,16 @@ bool RemoveOriginal(const web::Value& body, std::string& said, std::string& erro
         FILE* there=fopen(outputs[i].c_str(),"rb");
         if(there) fclose(there);
         else { error=leaf+" isn't compressed yet ("+name+" isn't there), so it stays."; return false; }
-        if(!CsoHolds(outputs[i],sizes[i],iso ? path : std::string(),why)) { error=leaf+" stays: "+why+"."; return false; }
+        if(!CsoHolds(outputs[i],path,iso ? -1 : int(i),why)) { error=leaf+" stays: "+why+"."; return false; }
     }
     std::string why;
-    if(!config::Recycle(config::ToUtf8(path),why)) { error=leaf+" stays: "+why+"."; return false; }
+    long long nowSize, nowModified;
+    if(!config::Stamp(original,nowSize,nowModified) || size!=nowSize || modified!=nowModified) {
+        error=leaf+" changed during verification, so it stays."; return false;
+    }
+    if(!config::Recycle(original,why)) { error=leaf+" stays: "+why+"."; return false; }
 #ifdef _WIN32
-    said=leaf+" is in the Recycle Bin; its compressed copy plays now.";
+    said=leaf+" was removed; its compressed copy plays now.";
 #else
     said=leaf+" is deleted; its compressed copy plays now.";
 #endif

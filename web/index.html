@@ -1876,8 +1876,8 @@ const leaf = path => path.split(/[\\/]/).pop();
 // asking): the server checks each copy holds the same disc first.
 async function removeOriginal(path, button, after) {
   const win = !S || S.platform === 'windows';
-  if (!(await confirmBox('Delete ' + leaf(path) + '?', [h('p', { style: { margin: 0 } }, 'Its compressed copy holds the same disc and plays in its place, with the same tile. NetDisc360 checks that before it deletes anything. ' +
-      (win ? 'It goes to the Recycle Bin, so you can get it back (on a network share it’s deleted for good).' : 'It’s deleted for good.'))], 'Delete it', true))) return;
+  if (!(await confirmBox('Delete ' + leaf(path) + '?', [h('p', { style: { margin: 0 } }, 'NetDisc360 checks the compressed copy before deleting the original. This can take a few minutes. The same tile will play the compressed copy. ' +
+      (win ? 'Windows uses the Recycle Bin when available. Deletion can be permanent, especially on network shares.' : 'It’s deleted for good.'))], 'Delete it', true))) return;
   if (button) button.disabled = true;
   try { const r = await api('compress/remove', { path }); toast(r.said); await loadPacks(true); if (after) after(); await refresh(); }
   catch (e) { toast(e.message, true); if (button) button.disabled = false; }
