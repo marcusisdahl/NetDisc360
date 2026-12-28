@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/marcusisdahl/NetDisc360/releases/latest"><img alt="Download the latest release" src="https://img.shields.io/github/v/release/marcusisdahl/NetDisc360?label=download&color=3ED9BC"></a>
+  <a href="https://github.com/marcusisdahl/NetDisc360/releases"><img alt="Downloads of all releases" src="https://img.shields.io/github/downloads/marcusisdahl/NetDisc360/total?label=downloads&color=3ED9BC"></a>
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Tests" src="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Adev"><img alt="Tests on the dev branch" src="https://img.shields.io/github/actions/workflow/status/marcusisdahl/NetDisc360/ci.yml?branch=dev&label=dev"></a>
   <a href="#docker"><img alt="Runs on Windows or Docker" src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20Docker-73B8FF"></a>
@@ -77,18 +78,18 @@ Keep your games on your PC or NAS and play them on your Xbox 360 just like insta
 
 You need a modded Xbox 360 with DashLaunch and Aurora, and a Windows PC or a NAS with your games on the same network. [What you need](#what-you-need) links to each of them.
 
-1. Download `NetDisc360.exe` and `NetDisc360.xex` from the [Releases](../../releases) page.
-2. Copy `NetDisc360.xex` to your USB drive, add a text file `NetDisc360.ini` next to it with the line `server=` and your PC's IP address (for example `server=192.168.1.20`), and load the plugin in `launch.ini`:
+1. From the [latest release](../../releases/latest), download **`NetDisc360.exe`** for the PC and **`NetDisc360-<version>.7z`** for the console. (On Linux or a NAS, skip the exe and use [Docker](#quick-install-with-docker-compose).)
+2. Unpack the 7z onto the root of your USB drive. It holds `NetDisc360.xex` (the plugin), `NetDisc360.ini`, a readme and the license. Open `NetDisc360.ini` in Notepad and change `server=192.168.1.1` to your PC's IP address.
+3. Add the plugin to DashLaunch's `launch.ini` on the same drive:
 
    ```ini
    [Plugins]
    plugin1 = Usb:\NetDisc360.xex
    ```
 
-3. In Aurora's settings, turn on the FTP server and add the scan path `Hdd1:\NetDisc360\Games` with depth 1.
-4. On the PC, start `NetDisc360.exe` and add your game folders on the dashboard that opens in your browser. On Linux or a NAS, run it with Docker Compose instead: get `docker-compose.yml` and `.env.example`, rename `.env.example` to `.env` and fill it in (see [Quick install with Docker Compose](#quick-install-with-docker-compose)), run `docker compose up -d` and open `http://<its address>:8360`.
-
-5. Reboot the console. Within a minute or two your games show up in Aurora's game list. Pick one and play.
+4. In Aurora's settings, turn on the FTP server and add the scan path `Hdd1:\NetDisc360\Games` with depth 1.
+5. On the PC, start `NetDisc360.exe` and add your game folders on the dashboard that opens in your browser.
+6. Reboot the console. Within a minute or two your games show up in Aurora's game list. Pick one and play.
 
 [Install](#install) goes through each step in detail, and [Docker](#docker) has every setting. For a step-by-step guide for your kind of computer (Docker Compose on Linux or Proxmox, a NAS, Windows, Docker Desktop on a Mac), see [docs/install.md](docs/install.md). To load games as fast as your network allows, see [Speed](#speed).
 
@@ -100,7 +101,7 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 - **A modded Xbox 360** on the same network as your PC. RGH and JTAG consoles work, and so do stock consoles with [BadUpdate](https://github.com/grimdoomer/Xbox360BadUpdate) or ABadAvatar 1.3 (see ConsoleMods' [BadUpdate guide](https://consolemods.org/wiki/BadUpdate)), with [XeUnshackle](https://github.com/Byrom90/XeUnshackle) or [XeUnshackle-Max](https://github.com/klofi/XeUnshackle-Max). NetDisc360 is developed on ABadAvatar 1.3 with XeUnshackle-Max, which carries on into Aurora by itself after the console starts (auto continue).
 - **[Aurora](https://consolemods.org/wiki/Xbox_360:Aurora)**, the dashboard your games show up in (tested with 0.7b.2), and **[DashLaunch](https://consolemods.org/wiki/Xbox_360:DashLaunch)**, which loads the plugins at boot.
-- **`NetDisc360.xex`** from this project's [Releases](../../releases) page. It makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
+- **`NetDisc360.xex`** and its settings file **`NetDisc360.ini`**, both in the `NetDisc360-<version>.7z` on this project's [Releases](../../releases) page. The plugin makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
 
 **On your PC or NAS**
 
@@ -111,21 +112,23 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 ## Install
 
+**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. 7-Zip also checks the 7z's contents as it unpacks. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you whether the `NetDisc360.xex` on your console is the version that goes with your `NetDisc360.exe`.
+
 ### 1. Set up the console
 
-1. **Copy the plugins to the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
+1. **Unpack `NetDisc360-<version>.7z` onto the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
 
    ```
    Usb:\
      launch.ini
-     NetDisc360.xex
-     NetDisc360.ini      <- you make this one in step 2
+     NetDisc360.xex      <- from the 7z
+     NetDisc360.ini      <- from the 7z, you fill it in in step 2
      NetUsb360.xex       <- optional, see More Xbox 360 homebrew
    ```
 
    On an RGH or JTAG console that keeps its plugins on the hard drive, put them in the same folder there instead (for example `Hdd1:\Plugins`).
 
-2. **Tell the plugin where your PC is.** Make a text file `NetDisc360.ini` next to `NetDisc360.xex` with the line `server=` and your PC's IP address, for example `server=192.168.1.20`. The server's dashboard shows this address, and its setup wizard makes the file for you. Give your PC a fixed address in your router, so it doesn't change.
+2. **Tell the plugin where your PC is.** Open `NetDisc360.ini` in a text editor and change `server=192.168.1.1` to your PC's IP address, for example `server=192.168.1.20`. The server's dashboard shows this address, and its setup wizard can make the file for you too. If you forget, the dashboard's **Health** page can write the right address in for you. Give your PC a fixed address in your router, so it doesn't change.
 
 3. **Load the plugins in DashLaunch.** Open `launch.ini` and set its `[Plugins]` section like this (leave the rest of the file as it is):
 
@@ -634,12 +637,6 @@ Aurora keeps its own list of the update each game has on, and each time it start
 - The launcher has no title name of its own; Aurora names each game from its online lookup by Title ID.
 - With `NetISO.xex` loaded first, `NetDisc360.xex` patches `NetISO.xex` 1.0 in memory and checks that its code is exactly where it expects; with any other NetISO version it leaves the plugin alone, so the Guide fix and the speed-up are off. Its own drive has neither problem.
 
-## NetISO Sync (for other NetISO servers)
-
-If your PC runs another NetISO server (`netiso-srv`, `server.exe`) instead of NetDisc360, NetISO Sync makes the game folders from the console. `build\NetISO Sync\` is the launcher without a game: copied to `Hdd1:\Apps\NetISO Sync` and started from Aurora, it asks the NetISO server for its ISOs, writes and removes game folders the way `NetDisc360.exe` does, and returns to Aurora. It reads ISOs only (no extracted folders or GOD packages, which only `NetDisc360.exe` serves) and doesn't change Aurora's category or start a scan.
-
-`server=` in its `netiso.ini` names the server if `netiso.xex.txt` doesn't, and `after=` names what to start when it's done (to run it at every boot as DashLaunch's Default, set `after=` to Aurora's XEX). `tools\netiso_aurora.py` makes the same folders on a PC, for copying by hand.
-
 ## How it works
 
 Each game's folder in `Hdd1:\NetDisc360\Games` holds a small launcher with the game's own Title ID and Media ID, so Aurora scans it as that game. When you pick it, the launcher draws the loading screen, asks `NetDisc360.xex`'s drive (`\Device\NetDisc360`) to mount the game, waits until the disc in the drive is that game, and boots it the way Aurora's own disc entry does. The drive answers the console's disc reads from the server, fakes the tray opening and closing so the console reads the new disc, and gives games the disc's media ID, as cOz's `NetISO.xex` did, so games and Aurora see a real disc. With `NetISO.xex` loaded first, the plugin patches it in memory instead, so the Guide keeps working, reads go out in bigger pieces, and a game's disc swaps reach the server.
@@ -654,9 +651,9 @@ You need Visual Studio 2022 with the "Desktop development with C++" workload, an
 .\build.ps1 -Tests
 ```
 
-This makes `build\NetDisc360.exe` (with the launcher built in), `build\NetDisc360.xex`, and `build\NetISO Sync\` (the launchers, which the exe carries; the Docker image takes them out of the release's `NetDisc360.exe`). The Docker image builds the server for Linux from the same source; see the [`Dockerfile`](Dockerfile).
+This makes `build\NetDisc360.exe` (with the launcher built in), `build\NetDisc360.xex`, and `build\NetISO Sync\` (the launchers, which the exe carries; the Docker image takes them out of the release's `NetDisc360.exe`; for using them without NetDisc360's server, see [NetISO Sync](docs/how-it-works.md#netiso-sync-for-other-netiso-servers)). The Docker image builds the server for Linux from the same source; see the [`Dockerfile`](Dockerfile).
 
-After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes `build\NetDisc360-<version>.7z` for the Xbox 360 Homebrew Store, with `NetDisc360.xex`, [`store\readme.txt`](store/readme.txt) and the license, which the store unpacks into `Apps\NetDisc360\`, and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
+After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes the console download `build\NetDisc360-<version>.7z`, with `NetDisc360.xex`, the example [`NetDisc360.ini`](store/NetDisc360.ini), [`store\readme.txt`](store/readme.txt) and the license (the Xbox 360 Homebrew Store unpacks the same 7z into `Apps\NetDisc360\`), and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
 
 Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc360/tree/dev), not `main`: each change there is published as the `dev` Docker image for testing, and `main` only gets `dev` merged into it for a release. To make a release, see [RELEASING.md](RELEASING.md).
 

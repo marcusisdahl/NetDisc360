@@ -3313,6 +3313,17 @@ print('lua ok')
         self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 127.0.0.9, this computer's address before; it names 127.0.0.1 now", out)
         with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
             self.assertEqual(f.read(), "; NetDisc360.xex\r\nwait = 90\r\nServer = 127.0.0.1:4323\r\n")
+        # The example NetDisc360.ini from the release, not filled in yet:
+        # its placeholder gets this computer's address too.
+        with open(os.path.join(ROOT, "store", "NetDisc360.ini"), newline="") as f:
+            example = f.read()
+        self.assertIn("server=192.168.1.1", example)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), "w", newline="") as f:
+            f.write(example)
+        out = self.push(extra=["--config", config])
+        self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 192.168.1.1, the example address it came with; it names 127.0.0.1 now", out)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
+            self.assertEqual(f.read(), example.replace("server=192.168.1.1", "server=127.0.0.1"))
         os.remove(os.path.join(usb, "Plugins", "NetDisc360.ini"))
         with open(os.path.join(usb, "launch.ini"), "w") as f:
             f.write("[Paths]\nDefault = Hdd:\\Apps\\Aurora\\Aurora.xex\n[Plugins]\nplugin1 = Usb:\\Plugins\\NetISO.xex\n")
@@ -6367,8 +6378,12 @@ class Dashboard(DashboardTest):
         ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")  # A port free on 127.0.0.2 itself.
         ftp_port = ftp.server_address[1]
         threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        # The NetDisc360.xex this server carries: the same file as the console's.
+        plugin = os.path.join(self.tmp.name, "NetDisc360.xex")
+        with open(plugin, "wb") as f:
+            f.write(b"DRIVE")
         try:
-            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port))
+            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port), "--plugin", plugin)
             found = self.json("POST", "/api/consoles/find", {"around": "127.0.0.2"})
             self.assertEqual(found["networks"], ["127.0.0.0/24"])
             self.assertEqual([(c["address"], c["aurora"]) for c in found["found"]], [("127.0.0.2", True)])
@@ -6387,6 +6402,8 @@ class Dashboard(DashboardTest):
             self.assertEqual([gone["kind"], gone["found"]], ["other", False])
             # The plugin's name since it has its own disc drive, from the hard drive as on an RGH console.
             self.assertEqual([drive["slot"], drive["kind"], drive["found"], drive["sha256"]], [4, "tiles", True, hashlib.sha256(b"DRIVE").hexdigest()])
+            # Whether it is the version this server comes with (releases have it only in the 7z).
+            self.assertEqual([drive["sameAsServer"], tiles["sameAsServer"]], [True, False])
             # server= in the NetDisc360.ini next to it, the port left off.
             self.assertEqual([drive[k] for k in ("txt", "server", "serverFrom")], [True, "10.0.0.7", "/Hdd1/Plugins/NetDisc360.ini"])
             # A login typed in the wizard is tried before it's saved.
