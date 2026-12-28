@@ -419,11 +419,11 @@ public:
         return true;
     }
     // The ISOs in it, as file numbers.
-    void Isos(std::vector<UInt32>& files, std::vector<ArchiveDisc>& discs) {
+    void Isos(std::vector<UInt32>& files, std::vector<ArchiveDisc>& discs, bool* other=NULL) {
         for(UInt32 i=0;i<db_.NumFiles;++i) {
             if(SzArEx_IsDir(&db_,i)) continue;
             std::string name=Name(i);
-            if(!EndsWith(name,".iso") || !SzArEx_GetFileSize(&db_,i)) continue;
+            if(!EndsWith(name,".iso") || !SzArEx_GetFileSize(&db_,i)) { if(other) *other=true; continue; }
             ArchiveDisc d; d.name=Leaf(name); d.size=SzArEx_GetFileSize(&db_,i);
             files.push_back(i); discs.push_back(d);
         }
@@ -573,11 +573,12 @@ public:
         open_=true;
         return true;
     }
-    void Isos(std::vector<mz_uint>& files, std::vector<ArchiveDisc>& discs) {
+    void Isos(std::vector<mz_uint>& files, std::vector<ArchiveDisc>& discs, bool* other=NULL) {
         for(mz_uint i=0;i<mz_zip_reader_get_num_files(&zip_);++i) {
             mz_zip_archive_file_stat st;
-            if(!mz_zip_reader_file_stat(&zip_,i,&st) || st.m_is_directory || !st.m_uncomp_size) continue;
-            if(!EndsWith(st.m_filename,".iso")) continue;
+            if(!mz_zip_reader_file_stat(&zip_,i,&st)) { if(other) *other=true; continue; }
+            if(st.m_is_directory) continue;
+            if(!st.m_uncomp_size || !EndsWith(st.m_filename,".iso")) { if(other) *other=true; continue; }
             ArchiveDisc d; d.name=Leaf(st.m_filename); d.size=st.m_uncomp_size;
             files.push_back(i); discs.push_back(d);
         }
@@ -771,16 +772,17 @@ DiscImage* OpenCsoImage(const std::string& path, std::string& error) {
     return image->Open(path,error) ? image.release() : NULL;
 }
 
-bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error) {
+bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error, bool* other) {
+    if(other) *other=false;
     discs.clear();
     if(IsZipName(path)) {
         Zip zip; std::vector<mz_uint> files;
         if(!zip.Open(path,error)) return false;
-        zip.Isos(files,discs);
+        zip.Isos(files,discs,other);
     } else {
         SevenZip archive; std::vector<UInt32> files;
         if(!archive.Open(path,error)) return false;
-        archive.Isos(files,discs);
+        archive.Isos(files,discs,other);
     }
     return true;
 }
@@ -849,11 +851,18 @@ U64 FreeBytes(const std::string& folder) {
 #endif
 }
 
-bool CompressDisc(const std::string& source, int entry, const std::string& output, bool keepWhole,
-                  CompressProgress& progress, const std::atomic<bool>* cancel, CompressResult& result, std::string& error) {
-    result=CompressResult();
-    std::unique_ptr<DiscImage> image;
-    StreamSource* stream=NULL;
+U64 RoomToCompress(U64 imageBytes) {
+    U64 blocks=(imageBytes+CsoBlock-1)/CsoBlock;
+    return imageBytes+(blocks+1)*4+(U64(64)<<20);
+}
+
+U64 FileBytes(const std::string& path) {
+    RawFile f; U64 size=0;
+    return f.Open(path,false) && f.Size(size) ? size : 0;
+}
+
+static bool OpenSource(const std::string& source, int entry, std::unique_ptr<DiscImage>& image,
+                       StreamSource*& stream, std::string& error) {
     if(entry<0) {
         std::unique_ptr<IsoSource> iso(new IsoSource);
         if(!iso->Open(source,error)) return false;
@@ -867,6 +876,53 @@ bool CompressDisc(const std::string& source, int entry, const std::string& outpu
         if(!sz->Open(source,entry,error)) return false;
         stream=sz.get(); image.reset(sz.release());
     }
+    return true;
+}
+
+bool CsoHolds(const std::string& cso, const std::string& source, int entry, std::string& error) {
+    std::unique_ptr<DiscImage> copy(OpenCsoImage(cso,error)), original;
+    StreamSource* stream=NULL;
+    if(!copy || !OpenSource(source,entry,original,stream,error)) return false;
+    const U64 total=original->Size();
+    if(!total || copy->Size()!=total) return Fail(error,"its compressed copy is a different size");
+
+    // Use the same map as compression. Only unreferenced filler can differ.
+    // An unrecognised image must match in full. Read archives to the end so
+    // their own integrity check also runs, even when the last sectors are padding.
+    UsedMap used(total);
+    if(!FindFiles(*original,used,NULL)) used.All();
+    if(stream && !stream->Error().empty()) return Fail(error,stream->Error());
+    std::vector<unsigned char> a(ReadAhead), b(ReadAhead);
+    for(U64 at=0;at<total;at+=ReadAhead) {
+        DWORD n=DWORD(std::min<U64>(ReadAhead,total-at));
+        if(!original->Read(at,a.data(),n)) return Fail(error,"the original disc can't be read");
+        if(!copy->Read(at,b.data(),n)) return Fail(error,"its compressed copy can't be read");
+        for(DWORD i=0;i<n;i+=Sector)
+            if(used.Used(size_t((at+i)/Sector)) && memcmp(a.data()+i,b.data()+i,std::min<DWORD>(Sector,n-i)))
+                return Fail(error,"its compressed copy holds a different disc");
+    }
+    if(stream && !stream->Finish()) return Fail(error,"the original archive failed its integrity check");
+    return true;
+}
+
+bool RoomFor(const std::string& output, U64 imageBytes, U64 reserved, std::string& error) {
+    U64 room=FreeBytes(Parent(output)), need=RoomToCompress(imageBytes);
+    if(!room) return true;  // Not known: the check after its file table is read still runs.
+    U64 left=room>reserved ? room-reserved : 0;
+    if(left>=need) return true;
+    char text[200];
+    if(reserved) _snprintf_s(text,sizeof(text),_TRUNCATE,"it needs up to %.1f GB, and only %.1f GB are free once the ones before it are done",double(need)/1e9,double(left)/1e9);
+    else _snprintf_s(text,sizeof(text),_TRUNCATE,"it needs up to %.1f GB, and only %.1f GB are free",double(need)/1e9,double(room)/1e9);
+    error=text;
+    return false;
+}
+
+bool CompressDisc(const std::string& source, int entry, const std::string& output, bool keepWhole,
+                  CompressProgress& progress, const std::atomic<bool>* cancel, CompressResult& result, std::string& error) {
+    result=CompressResult();
+    std::unique_ptr<DiscImage> image;
+    StreamSource* stream=NULL;
+    if(!OpenSource(source,entry,image,stream,error)) return false;
     const U64 total=image->Size();
     if(!total) return Fail(error,"the disc is empty");
     result.imageBytes=total;

@@ -26,7 +26,8 @@ DiscImage* OpenCsoImage(const std::string& path, std::string& error);
 // The ISOs in an archive: their names inside it (UTF-8, without folders)
 // and sizes. False with why in error if it can't be read.
 struct ArchiveDisc { std::string name; U64 size; };
-bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error);
+// If supplied, other reports files that would not be kept in a CSO.
+bool ListArchive(const std::string& path, std::vector<ArchiveDisc>& discs, std::string& error, bool* other=NULL);
 
 // The .7z and .zip files in folder and its subfolders that hold an ISO, and
 // where each ISO's CSO goes (next to the archive; native paths).
@@ -61,4 +62,17 @@ bool CompressDisc(const std::string& source, int entry, const std::string& outpu
 
 // Free bytes on the drive that holds folder; 0 if not known.
 U64 FreeBytes(const std::string& folder);
+// The most room the CSO of a disc image of imageBytes can take while it is
+// made: every byte of the disc, its block table, and some to spare. Checked
+// before a disc is queued; once its file table is read, the real need (only
+// the space its files use) is checked again.
+U64 RoomToCompress(U64 imageBytes);
+// Whether the CSO at output, of a disc image of imageBytes, fits on its
+// drive with reserved bytes already promised to the ones before it; if not,
+// why, in error ("it needs up to 7.9 GB, and only 3.1 GB are free").
+bool RoomFor(const std::string& output, U64 imageBytes, U64 reserved, std::string& error);
+// A file's size; 0 if it can't be read.
+U64 FileBytes(const std::string& path);
+// Compare every used sector with the ISO (entry -1) or archive disc before removal.
+bool CsoHolds(const std::string& cso, const std::string& source, int entry, std::string& error);
 }
