@@ -90,7 +90,7 @@ You need a modded Xbox 360 with DashLaunch and Aurora, and a Windows PC or a NAS
 
 5. Reboot the console. Within a minute or two your games show up in Aurora's game list. Pick one and play.
 
-[Install](#install) goes through each step in detail, and [Docker](#docker) has every setting. To load games as fast as your network allows, see [Speed](#speed).
+[Install](#install) goes through each step in detail, and [Docker](#docker) has every setting. For a step-by-step guide for your kind of computer (Docker Compose on Linux or Proxmox, a NAS, Windows, Docker Desktop on a Mac), see [docs/install.md](docs/install.md). To load games as fast as your network allows, see [Speed](#speed).
 
 ## What you need
 
