@@ -23,6 +23,7 @@
 #include "guests.h"
 #include "picture.h"
 #include "saves.h"
+#include "stats.h"
 #include "sync.h"
 #include "installed.h"
 #include "party.h"
@@ -183,6 +184,10 @@ struct Options {
     // this computer's key there (kept protected like the passwords), and its
     // device id and name there. No key: no sync.
     std::string syncUrl, syncKey, syncId, syncName;
+    // Anonymous usage statistics (StatsLoop, stats.h): "" until the user was
+    // asked, then "yes" or "no"; the random install id (only while yes); and
+    // the statistics Worker's address (--stats-url for the tests).
+    std::string statsShare, statsId, statsUrl;
     std::string xboxUnity;  // XboxUnity's API (see titleupdates.h); --xboxunity for the tests.
     // Microsoft's servers that still have each title's icon (see GodArt):
     // download.xbox.com's address, then image.xboxlive.com's after a ;, or
@@ -204,7 +209,7 @@ struct Options {
                 pluginSet("NetISO.xex, NetIsoTiles.xex, xbdm.xex, AutoDNS.xex, JRPC2.xex"),
                 auroraWebUser("xboxhttp"), auroraWebPassword("xboxhttp"), auroraWebPort(9999), followAddress(true), keepAwake(true), autoOffMinutes(0), xbdmPort(XbdmPort),
                 namePort(ConsoleNamePort), showName(true), wake(true), saveBackup(true), saveKeep(10), saveDelay(10), saveRetry(60), saveFollow(true),
-                xboxUnity("https://xboxunity.net/Resources/Lib"), xboxImages("http://download.xbox.com;http://image.xboxlive.com"),
+                statsUrl("https://netdisc360-stats.isdahl.workers.dev"), xboxUnity("https://xboxunity.net/Resources/Lib"), xboxImages("http://download.xbox.com;http://image.xboxlive.com"),
                 tuAuto(true), tuAutoDelay(300), tuAutoRetry(3600), tileMode("folder") {}
 };
 // The dashboard changes the settings while the server runs, so they're read
@@ -1896,6 +1901,7 @@ void RateLoop() {
                     c.rate[second%RateSeconds]=rate; c.rateSecond[second%RateSeconds]=second;
                     total+=rate;
                 }
+                stats::AddStreamed((unsigned long long)total);
                 Peak=std::max(Peak,total);
                 RateSecond=second;
             }
@@ -2211,7 +2217,7 @@ private:
         mounted_=found->name; mountedTitle_=found->titleId; pastEnd_=false;
         readSinceMount_=0; playPending_=console_!=NULL;
         Mounted();
-        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; }
+        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; stats::AddStart(); }
         if(!quiet_) {
             if(found->kind==DiscIso && iso_.Note()=="ISO") Log("%s: mounted %s.",peer_,found->name.c_str());
             else Log("%s: mounted %s (%s).",peer_,found->name.c_str(),iso_.Note().c_str());
@@ -4497,6 +4503,8 @@ bool Save() {
     f.Set("sync_key",o.syncKey.empty() ? std::string() : config::Protect(o.syncKey));
     f.Set("sync_id",o.syncId);
     f.Set("sync_name",o.syncName);
+    f.Set("stats_share",o.statsShare);
+    f.Set("stats_id",o.statsShare=="yes" ? o.statsId : std::string());
     f.Set("skip_installed",o.skipInstalled ? "1" : "0");
     f.Set("installed_folders",o.installedFolders);
     f.Set("aurora_scripts",o.auroraScripts ? "1" : "0");
@@ -4592,6 +4600,13 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
 
 // The settings file's values over the command line's. The window kept extra
 // command-line options in "options"; they come first, so the other keys win.
+// An install id for the statistics: 32 lower-case hex digits (stats::NewInstall).
+bool GoodInstall(const std::string& id) {
+    if(id.size()!=32) return false;
+    for(size_t i=0;i<id.size();++i) if(!((id[i]>='0' && id[i]<='9') || (id[i]>='a' && id[i]<='f'))) return false;
+    return true;
+}
+
 bool LoadConfig(Options& o) {
     config::File f;
     if(!f.Load(o.configPath)) return false;
@@ -4661,6 +4676,8 @@ bool LoadConfig(Options& o) {
     // user): settings restored from another computer don't sync as that one.
     o.syncUrl=f.Get("sync_url"); o.syncName=f.Get("sync_name"); o.syncKey.clear(); o.syncId.clear();
     if(!f.Get("sync_key").empty() && config::Unprotect(f.Get("sync_key"),password) && !o.syncUrl.empty()) { o.syncKey=password; o.syncId=f.Get("sync_id"); }
+    if(f.Get("stats_share")=="yes" || f.Get("stats_share")=="no") o.statsShare=f.Get("stats_share");
+    o.statsId=o.statsShare=="yes" && GoodInstall(f.Get("stats_id")) ? f.Get("stats_id") : std::string();
     if(f.Has("aurora_web_port")) o.auroraWebPort=std::max(1,std::min(65535,int(f.Number("aurora_web_port",o.auroraWebPort))));
     o.followAddress=Flag(f,"follow_address",o.followAddress);
     o.keepAwake=Flag(f,"keep_awake",o.keepAwake);
@@ -6533,6 +6550,7 @@ void State(web::Reply& out) {
     j.Set("restartAurora",o.restartAurora).Set("auroraWebUser",o.auroraWebUser).Set("auroraWebPasswordSet",!o.auroraWebPassword.empty());
     j.Set("auroraWebPort",o.auroraWebPort).Set("followAddress",o.followAddress).Set("keepAwake",o.keepAwake).Set("autoOffMinutes",o.autoOffMinutes);
     j.Set("showName",o.showName).Set("tidyAurora",o.tidyAurora).Set("pluginSet",o.pluginSet).Set("pluginKit",o.pluginKit);
+    j.Set("statsShare",o.statsShare).Set("statsOn",!o.statsUrl.empty());
 #ifdef _WIN32
     if(InTray) j.Set("startWithWindows",StartsWithWindows());
 #endif
@@ -8172,6 +8190,149 @@ void SyncApi(const std::string& what, const web::Value& v, web::Reply& out) {
     web::Json j;
     j.Open('{').Set("ok",true);
     SyncJson(j,Current());
+    j.Close('}');
+    out.body=j.Text();
+}
+
+// Anonymous usage statistics (stats.h) -------------------------------------------
+
+// Seconds after the start before the first report (--stats-delay for the
+// tests), then one a day; one that failed is tried again an hour later.
+double StatsDelay = 600;
+const double StatsEvery = 86400, StatsRetry = 3600;
+std::mutex StatsStateLock;
+struct StatsState {
+    long long last, lastOk;  // Unix times of the last report tried and the last one that went.
+    std::string error;       // Why the last one didn't go ("" if it did).
+    std::string everyone;    // Everyone's totals, as the Worker gave them, and when (Now()).
+    double everyoneAt;
+    StatsState() : last(0), lastOk(0), everyoneAt(-1e9) {}
+} StatsNow;
+std::atomic<bool> StatsAsked(false);
+
+// The report as it would be sent now (with the install id o has, or a
+// stand-in for the preview before there is one).
+std::string StatsReport(const Options& o) {
+    stats::Facts f;
+    f.install=o.statsId.empty() ? std::string(32,'0') : o.statsId;
+    f.version=NETDISC_VERSION;
+    f.system=stats::System(InDocker);
+    {
+        std::lock_guard<std::mutex> hold(GamesListLock);
+        f.games=(long long)GamesList.size();
+        for(size_t i=0;i<GamesList.size();++i) {
+            const IsoFile& g=GamesList[i];
+            if(g.xbe) ++f.xbox1;
+            if(g.kind==DiscIso) ++f.iso; else if(g.kind==DiscCso) ++f.compressed; else if(g.kind==DiscGod) ++f.god; else ++f.extracted;
+        }
+    }
+    f.consoles=(long long)AllConsoles().size();
+    {
+        double seconds=0;
+        std::lock_guard<std::mutex> hold(PlaysLock);
+        for(std::map<std::string,Played>::const_iterator p=Plays.begin();p!=Plays.end();++p) seconds+=p->second.seconds;
+        f.hoursPlayed=(long long)(seconds/3600);
+    }
+    f.tileMode=o.tileMode;
+    // Which features are on (the Worker knows exactly these names).
+    const std::pair<const char*,bool> features[]={
+        std::make_pair("tray",InTray), std::make_pair("password",!web::PasswordHash().empty()), std::make_pair("otherDevices",o.webLan || o.webAddress!="127.0.0.1"),
+        std::make_pair("sync",!o.syncKey.empty()), std::make_pair("saveBackups",o.saveBackup), std::make_pair("savesFollow",o.saveBackup && o.saveFollow),
+        std::make_pair("tuAuto",o.tuAuto), std::make_pair("updateCheck",o.updateCheck), std::make_pair("updateAuto",o.updateAuto),
+        std::make_pair("auroraScripts",o.auroraScripts), std::make_pair("tidyAurora",o.tidyAurora), std::make_pair("autoOff",o.autoOffMinutes>0),
+        std::make_pair("showName",o.showName), std::make_pair("skipInstalled",o.skipInstalled), std::make_pair("wake",o.wake),
+    };
+    for(size_t i=0;i<sizeof(features)/sizeof(features[0]);++i) if(features[i].second) f.features.push_back(features[i].first);
+    return stats::Report(f);
+}
+
+void StatsLoop() {
+    double next=Now()+StatsDelay;
+    for(int tick=0;;++tick) {
+        Sleep(1000);
+        if(tick%60==0) stats::Keep();
+        if(!StatsAsked && Now()<next) continue;
+        StatsAsked=false;
+        Options o=Current();
+        if(o.statsShare!="yes" || o.statsId.empty() || o.statsUrl.empty()) { next=Now()+StatsRetry; continue; }
+        stats::Keep();
+        std::string error;
+        bool sent=stats::Send(o.statsUrl,StatsReport(o),error);
+        next=Now()+(sent ? StatsEvery : StatsRetry);
+        std::lock_guard<std::mutex> hold(StatsStateLock);
+        bool told=!StatsNow.error.empty();
+        StatsNow.last=(long long)time(NULL);
+        if(sent) StatsNow.lastOk=StatsNow.last;
+        StatsNow.error=sent ? std::string() : error;
+        if(!sent && !told) Log("Statistics: %s (tried again in an hour).",error.c_str());
+    }
+}
+
+void StatsJson(web::Json& j, const Options& o) {
+    std::string report=StatsReport(o);
+    std::lock_guard<std::mutex> hold(StatsStateLock);
+    j.Set("share",o.statsShare).Set("asked",!o.statsShare.empty()).Set("on",!o.statsUrl.empty()).Set("url",o.statsUrl);
+    j.Key("report").Raw(report);
+    j.Set("last",StatsNow.last).Set("lastOk",StatsNow.lastOk).Set("error",StatsNow.error);
+    j.Key("here").Open('{').Set("streamed",stats::Streamed()).Set("gameStarts",stats::Starts()).Set("since",stats::Since()).Close('}');
+}
+
+// The dashboard's Statistics: GET /api/stats (what's sent and what's kept
+// here), GET /api/stats/everyone (the Worker's totals, kept 10 minutes) and
+// POST /api/stats {share: true or false}.
+void StatsApi(const std::string& method, const std::string& what, const web::Value& v, web::Reply& out) {
+    Options o=Current();
+    if(method=="GET" && what=="everyone") {
+        if(o.statsUrl.empty()) { out.Error(400,"This NetDisc360 has no statistics address."); return; }
+        std::string body, error;
+        {
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            if(Now()-StatsNow.everyoneAt<600) body=StatsNow.everyone;
+        }
+        if(body.empty()) {
+            if(!stats::Everyone(o.statsUrl,body,error)) { out.Error(502,error); return; }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.everyone=body; StatsNow.everyoneAt=Now();
+        }
+        out.body=body;
+        return;
+    }
+    if(method=="POST" && what.empty()) {
+        bool share=false;
+        if(!Bool(v,"share",share)) { out.Error(400,"Send share: true or false."); return; }
+        if(o.configPath.empty()) { out.Error(400,"The settings aren't kept in a file (start NetDisc360 with --config), so the choice couldn't be kept."); return; }
+        std::string dropped;
+        {
+            std::lock_guard<std::mutex> hold(SettingsLock);
+            if(share) {
+                if(Settings.statsId.empty()) Settings.statsId=stats::NewInstall();
+                Settings.statsShare="yes";
+            } else {
+                dropped=Settings.statsId;
+                Settings.statsShare="no"; Settings.statsId.clear();
+            }
+        }
+        Save();
+        if(share && o.statsShare!="yes") {
+            Log("Statistics: you chose to share anonymous statistics (Settings, Statistics shows what is sent).");
+            StatsAsked=true;
+        } else if(!share && o.statsShare!="no") {
+            Log("Statistics: you chose not to share anonymous statistics; nothing is sent.");
+            // What this install sent before is taken out of everyone's totals.
+            if(!dropped.empty() && !o.statsUrl.empty()) {
+                std::string url=o.statsUrl;
+                std::thread([url,dropped]() {
+                    std::string error;
+                    if(!stats::Forget(url,dropped,error)) Log("Statistics: this install's numbers couldn't be removed: %s",error.c_str());
+                }).detach();
+            }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.last=StatsNow.lastOk=0; StatsNow.error.clear();
+        }
+    } else if(!(method=="GET" && what.empty())) { out.Error(404,"Not here."); return; }
+    web::Json j;
+    j.Open('{').Set("ok",true);
+    StatsJson(j,Current());
     j.Close('}');
     out.body=j.Text();
 }
@@ -15171,6 +15332,7 @@ void Api(const web::Request& r, web::Reply& out) {
         else if(SavesFolder(o).empty() || !saves::Named(name) || !config::RemoveFile(SavePath(o,name))) out.Error(404,"That save backup isn't there any more.");
         else { Log("Deleted the save backup %s.",name.c_str()); out.body="{\"ok\":true}"; }
     } else if(r.method=="POST" && !r.path.compare(0,10,"/api/sync/")) SyncApi(r.path.substr(10),body,out);
+    else if(r.path=="/api/stats" || !r.path.compare(0,11,"/api/stats/")) StatsApi(r.method,r.path.size()>11 ? r.path.substr(11) : std::string(),body,out);
     else if(r.method=="GET" && r.path=="/api/update") UpdateInfo(out);
     else if(r.method=="POST" && r.path=="/api/update/check") {
         if(!ChecksUpdates(Current())) out.Error(400,"The dashboard checks for updates itself here.");
@@ -15319,7 +15481,7 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         const std::string& a=args[i];
         bool hasValue=i+1<args.size();
         if(fromFile && (a=="-h" || a=="--help" || a=="/?" || a=="--push-once" || a=="--config" || a=="--releases" ||
-                        a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
+                        a=="--stats-url" || a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
         if(a=="-h" || a=="--help" || a=="/?") { Usage(); exit(0); }
         else if(a=="-r" || a=="-b") {}
         else if(a=="-v") o.verbose=true;
@@ -15347,6 +15509,8 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         else if(hasValue && a=="--xbdm-port") o.xbdmPort=atoi(args[++i].c_str());
         else if(hasValue && a=="--name-port") o.namePort=atoi(args[++i].c_str());  // For the tests.
         else if(hasValue && a=="--xboxunity") o.xboxUnity=args[++i];
+        else if(hasValue && a=="--stats-url") o.statsUrl=args[++i];  // For the tests ("" for none).
+        else if(hasValue && a=="--stats-delay") StatsDelay=std::max(0.0,atof(args[++i].c_str()));  // For the tests.
         else if(hasValue && a=="--xbox-images") o.xboxImages=args[++i];
         else if(hasValue && a=="--lookup-seconds") tu::LookupSeconds=std::max(1,atoi(args[++i].c_str()));  // For the tests.
         else if(hasValue && a=="--port") o.port=atoi(args[++i].c_str());
@@ -15414,6 +15578,13 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
     // Without a settings file nothing the wizard sets would be kept.
     if(o.configPath.empty()) o.wizardDone=true;
     if(o.folders.empty() && o.configPath.empty()) o.folders.push_back(".");
+    // Docker's NETDISC_STATS=yes or no answers the statistics question
+    // before it's asked; a choice made on the dashboard wins after that.
+    if(const char* share=getenv("NETDISC_STATS")) {
+        if(o.statsShare.empty() && (!strcmp(share,"yes") || !strcmp(share,"no"))) o.statsShare=share;
+    }
+    if(o.statsShare=="yes" && o.statsId.empty()) o.statsId=stats::NewInstall();
+    stats::Open(o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"stats.ini");
     if(const char* password=getenv("NETDISC_WEB_PASSWORD")) {
         if(*password) { web::SetPasswordHash(web::HashPassword(password)); PasswordFixed=true; }
     }
@@ -15541,6 +15712,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 #endif
     std::thread(BackupLoop).detach();
     std::thread(SyncLoop).detach();
+    std::thread(StatsLoop).detach();
     std::thread(SaveLoop).detach();
     std::thread(UpdateLoop).detach();
     std::thread(TuAutoLoop).detach();
@@ -15550,6 +15722,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 
 void ServerStopping() {
     Options o=Current();
+    stats::Keep();
     std::vector<Console*> consoles=AllConsoles();
     for(size_t i=0;i<consoles.size();++i) PlayEnded(*consoles[i]);
     std::shared_ptr<std::atomic<int> > left(new std::atomic<int>(0));
