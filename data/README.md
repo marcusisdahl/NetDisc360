@@ -45,6 +45,6 @@ count the higher one known.
 ### Licence
 
 `systemlink.json`, and `server/systemlink.cpp` made from it, are under
-CC BY-SA 4.0, not the MIT licence of the rest of NetDisc360. Share changes
+CC BY-SA 4.0, not the GPL-3.0 licence of the rest of NetDisc360 (CC BY-SA 4.0 allows its use in GPL-3.0 code). Share changes
 to them under the same licence, and keep the attribution above (the
 dashboard shows it under the System Link list).
