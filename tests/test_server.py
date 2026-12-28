@@ -136,7 +136,7 @@ def build_server():
                                                "server/web.cpp", "server/config.cpp", "server/backup.cpp", "server/update.cpp",
                                                "server/installed.cpp", "server/aurora.cpp", "server/auroradb.cpp", "server/titleupdates.cpp", "server/system.cpp", "server/saves.cpp", "server/wake.cpp",
                                                "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/stats.cpp", "server/health.cpp",
-                                               "server/compress.cpp", "server/codecs.cpp", "shared/library.cpp", "shared/isvr.cpp")]
+                                               "server/compress.cpp", "server/tasks.cpp", "server/codecs.cpp", "shared/library.cpp", "shared/isvr.cpp")]
     subprocess.run(["g++", "-std=c++11", "-O1", "-Wall", "-pthread", "-include", os.path.join(HERE, "posix_compat.h"),
                     "-o", SERVER] + sources, check=True)
 
@@ -2462,9 +2462,21 @@ print('lua ok')
         run_aurora_script(online, self.xbox, content, settings)
         with contextlib.closing(sqlite3.connect(settings)) as db:
             self.assertEqual([r[0] for r in db.execute("SELECT TitleUpdateId FROM ActiveTitleUpdates ORDER BY TitleUpdateId")], [3, 5, 6, 7])
-        with contextlib.closing(sqlite3.connect(content)) as db:  # Only the copy is added; no entry goes.
+        # 3 gets 2's copy; 2 and 4, now off and in a place the console doesn't
+        # read, with a twin in the right one, go from the list.
+        with contextlib.closing(sqlite3.connect(content)) as db:
             self.assertEqual(db.execute("SELECT Id, BackupPath FROM TitleUpdates ORDER BY Id").fetchall(),
-                             [(2, "Game:\\Data\\mw2"), (3, "Game:\\Data\\mw2"), (4, None), (5, "Game:\\Data\\fifa"), (6, None), (7, "Game:\\Data\\y")])
+                             [(3, "Game:\\Data\\mw2"), (5, "Game:\\Data\\fifa"), (6, None), (7, "Game:\\Data\\y")])
+        # Keep an entry with no twin on this drive or the only record of a backup.
+        with contextlib.closing(sqlite3.connect(content)) as db, db:
+            db.execute("INSERT INTO TitleUpdates (Id, FileName, LiveDeviceId, LivePath, TitleId, MediaId, Hash, BackupPath) VALUES (8, 'TU_LONE', 'dev', ?, 1, 2, 'EE', 'x')", (mw2,))
+            db.executemany("INSERT INTO TitleUpdates (Id, FileName, LiveDeviceId, LivePath, TitleId, MediaId, Hash, BackupPath) VALUES (?, 'TU_OTHER', ?, ?, 1, 2, ?, ?)", [
+                (9, 'other', '\\Cache\\', 'EE', 'y'),
+                (10, 'dev', mw2, 'FF', 'only copy'),
+                (11, 'dev', '\\Cache\\', 'FF', None)])
+        run_aurora_script(online, self.xbox, content, settings)
+        with contextlib.closing(sqlite3.connect(content)) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT Id FROM TitleUpdates ORDER BY Id")], [3, 5, 6, 7, 8, 9, 10, 11])
 
     def test_updates_the_first_netiso_rule_in_aurora(self):
         # The very first servers ("NetISO for Aurora") counted only \NetISO\:
@@ -6371,9 +6383,10 @@ class Dashboard(DashboardTest):
             self.assertIn(name, facts)
         folders = [f["value"] for f in listed if f["name"] == "Game folder"]
         self.assertTrue(folders[0].startswith(self.isos + ": opens, "))
-        self.assertEqual(folders[1], gone + ": can't be opened, no such folder")
+        missing = "Windows finds no such folder" if os.name == "nt" else "no such folder"
+        self.assertEqual(folders[1], gone + ": can't be opened, " + missing)
         folders = {f["path"]: f for f in self.json("GET", "/api/state")["folders"]}
-        self.assertEqual(folders[gone]["problem"], "no such folder")
+        self.assertEqual(folders[gone]["problem"], missing)
         self.assertNotIn("problem", folders[self.isos])
         logs = os.path.join(self.tmp.name, "logs")
         deadline = time.time() + 5
