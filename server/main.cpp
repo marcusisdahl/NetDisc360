@@ -796,6 +796,8 @@ struct Console {
         dbListedAt[0]=dbListedAt[1]=0;
         for(int i=0;i<RateSeconds;++i) { rate[i]=0; rateSecond[i]=-1; }
     }
+    // Under ConsoleLock. A forgotten console shows up again when it returns.
+    bool Forgotten() const { return hiddenAt!=-2 && seenAt<=hiddenAt && !connections; }
     double RateAt(long long second) const { return rateSecond[second%RateSeconds]==second ? rate[second%RateSeconds] : 0; }
 };
 std::mutex ConsoleLock;  // Taken before SettingsLock when both are.
@@ -6353,7 +6355,7 @@ std::vector<ConsoleUpdates> UpdatesOf(const std::vector<std::string>& only) {
         for(size_t i=0;i<consoles.size();++i) {
             const Console& c=*consoles[i];
             if(only.empty() ? i!=k : only[k]!=c.text) continue;
-            if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+            if(only.empty() && c.Forgotten()) continue;
             ConsoleUpdates u;
             u.address=c.text; u.read=c.titleUpdatesRead!=0; u.readAt=c.titleUpdatesRead; u.error=c.titleUpdatesError; u.updates=c.titleUpdates;
             out.push_back(u);
@@ -6593,8 +6595,8 @@ void State(web::Reply& out) {
             Console& c=*consoles[i];
             total+=c.sent;
             rate+=c.RateAt(last);
+            if(c.Forgotten()) continue;
             long long at=c.seenAt;
-            if(c.hiddenAt!=-2 && at<=c.hiddenAt && !c.connections) continue;  // Forgotten.
             // Its own name, or as last read (the settings file's).
             std::string name=c.name, id=c.id;
             for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) { name=known[k].name; id=known[k].id; }
@@ -8210,6 +8212,25 @@ struct StatsState {
 } StatsNow;
 std::atomic<bool> StatsAsked(false);
 
+// Count the same consoles as the dashboard. A saved console may not have
+// reconnected since startup, and a new one may not have been saved yet.
+long long StatsConsoleCount() {
+    std::set<std::string> addresses;
+    {
+        std::lock_guard<std::mutex> hold(SettingsLock);
+        for(size_t i=0;i<Known.size();++i) addresses.insert(Known[i].address);
+    }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        for(size_t i=0;i<Consoles.size();++i) {
+            const Console& c=*Consoles[i];
+            if(c.Forgotten()) addresses.erase(c.text);
+            else addresses.insert(c.text);
+        }
+    }
+    return (long long)addresses.size();
+}
+
 // The report as it would be sent now (with the install id o has, or a
 // stand-in for the preview before there is one).
 std::string StatsReport(const Options& o) {
@@ -8226,7 +8247,7 @@ std::string StatsReport(const Options& o) {
             if(g.kind==DiscIso) ++f.iso; else if(g.kind==DiscCso) ++f.compressed; else if(g.kind==DiscGod) ++f.god; else ++f.extracted;
         }
     }
-    f.consoles=(long long)AllConsoles().size();
+    f.consoles=StatsConsoleCount();
     {
         double seconds=0;
         std::lock_guard<std::mutex> hold(PlaysLock);
@@ -12644,7 +12665,7 @@ std::string PartyText(unsigned long long version, const std::string& address) {
             std::string state;
             {
                 std::lock_guard<std::mutex> hold(ConsoleLock);
-                if(c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(c.Forgotten()) continue;
                 state=c.offline ? "off" : c.connections>0 && !c.mounted.empty() && !c.inAurora ? "game" : c.answers || c.connections>0 ? "aurora" : "off";
             }
             if(ShowsWheel(c.text)) state="wheel";
@@ -14464,7 +14485,7 @@ void SystemLinkList(web::Reply& out) {
             for(size_t i=0;i<consoles.size();++i) {
                 const Console& c=*consoles[i];
                 if(only.empty() ? i!=k : only[k]!=c.text) continue;
-                if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(only.empty() && c.Forgotten()) continue;
                 std::set<DWORD> has;
                 for(std::map<DWORD,std::vector<std::string> >::const_iterator t=listed.begin();t!=listed.end();++t)
                     for(size_t n=0;n<t->second.size();++n) if(c.tiles.count(t->second[n])) has.insert(t->first);
