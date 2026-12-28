@@ -38,7 +38,7 @@ jobs:
     if: github.event.release.tag_name != 'dev-launchers' && inputs.tag != 'dev-launchers'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.DEV == 'true' && github.sha || env.TAG }}
       - name: Verify and extract this dev build's Xbox files
@@ -57,7 +57,7 @@ jobs:
             echo "::error::Tag $TAG doesn't match NETDISC_VERSION in server/version.h; set the version there before tagging."
             exit 1
           }
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -65,7 +65,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/marcusisdahl/netdisc360
           # A release gets its version and latest; a test version
@@ -78,7 +78,7 @@ jobs:
             type=raw,value=latest,enable=${{ env.DEV != 'true' && !contains(env.TAG, '-') }}
             type=raw,value=dev,enable=${{ env.DEV == 'true' }}
             type=sha,prefix=dev-,enable=${{ env.DEV == 'true' }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
