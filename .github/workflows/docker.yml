@@ -1,12 +1,11 @@
 # Publishes the Docker image to ghcr.io/marcusisdahl/netdisc360:
 # - when a release is published: tagged with its version and latest, with that
-#   release's launchers (NetISO-Sync.zip, which must be attached before the
-#   release is published). It can also be run by hand for an existing release
+#   release's Xbox files (taken out of its NetDisc360.exe, which must be
+#   attached before the release is published). It can also be run by hand for an existing release
 #   tag.
 # - on every push to the dev branch: tagged dev (and dev-<commit>), for
-#   testing what will be in the next release. It uses the dev launchers
-#   (NetISO-Sync.zip on the dev-launchers pre-release, see RELEASING.md), or
-#   the latest release's when there are none.
+#   testing what will be in the next release. It uses the dev build's Xbox
+#   files, verified against the Xbox sources (see RELEASING.md).
 name: Docker image
 
 on:
@@ -17,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish (its NetISO-Sync.zip is used)
+        description: Release tag to publish (the Xbox files in its NetDisc360.exe are used)
         required: true
 
 permissions:
@@ -35,11 +34,22 @@ env:
 
 jobs:
   publish:
+    # The SDK bundle supplies dev builds. It is never a product release.
+    if: github.event.release.tag_name != 'dev-launchers' && inputs.tag != 'dev-launchers'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.DEV == 'true' && github.sha || env.TAG }}
+      - name: Verify and extract this dev build's Xbox files
+        if: env.DEV == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download dev-launchers -p NetDisc360.exe -p dev-launchers.json -D "$RUNNER_TEMP/xbox"
+          python3 tools/dev_bundle.py verify "$RUNNER_TEMP/xbox"
+          python3 tools/exe_files.py "$RUNNER_TEMP/xbox/NetDisc360.exe" docker/launcher
+          sha256sum docker/launcher/NetDisc360.xex
       - name: Check the tag matches server/version.h
         if: env.DEV != 'true'
         run: |
@@ -47,7 +57,7 @@ jobs:
             echo "::error::Tag $TAG doesn't match NETDISC_VERSION in server/version.h; set the version there before tagging."
             exit 1
           }
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v3
         with:
@@ -55,7 +65,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/marcusisdahl/netdisc360
           # A release gets its version and latest; a test version
@@ -68,7 +78,7 @@ jobs:
             type=raw,value=latest,enable=${{ env.DEV != 'true' && !contains(env.TAG, '-') }}
             type=raw,value=dev,enable=${{ env.DEV == 'true' }}
             type=sha,prefix=dev-,enable=${{ env.DEV == 'true' }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -76,6 +86,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            LAUNCHER_URL=https://github.com/${{ github.repository }}/releases/${{ env.DEV == 'true' && 'download/dev-launchers' || format('download/{0}', env.TAG) }}/NetISO-Sync.zip
-            LAUNCHER_FALLBACK_URL=${{ env.DEV == 'true' && format('https://github.com/{0}/releases/latest/download/NetISO-Sync.zip', github.repository) || '' }}
+            LAUNCHER_URL=https://github.com/${{ github.repository }}/releases/${{ env.DEV == 'true' && 'download/dev-launchers' || format('download/{0}', env.TAG) }}/NetDisc360.exe
+            REQUIRE_DEV_BUNDLE=${{ env.DEV == 'true' && '1' || '0' }}
             REQUIRE_LAUNCHER=1

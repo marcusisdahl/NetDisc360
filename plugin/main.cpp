@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include "../shared/isvr.h"
+#include "identity.h"
 #include "../server/version.h"
 #include "../shared/build_id.h"
 #include "disc.h"
@@ -634,7 +635,9 @@ static ServerState CheckServer(char* where,size_t capacity) {
     else {
         closesocket(probe);
         nia::IsvrClient client(3);
-        bool up=client.Connect(address,port,2) && client.Ping();
+        XNADDR own={0};
+        DWORD status=XNetGetTitleXnAddr(&own);
+        bool up=client.Connect(address,port,2) && client.Ping(AdapterToken(status,own));
         if(up) Note("The server answers."); else Note("The server doesn't answer: %s",client.Error());
         client.Close();
         state=up ? ServerUp : ServerDown;

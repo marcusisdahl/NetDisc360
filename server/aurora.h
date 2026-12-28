@@ -70,7 +70,8 @@ bool XbdmAnswer(DWORD address, int port, const std::string& command, std::string
 // off) or isn't an Xbox 360's. name is plain text (entities decoded, no
 // control characters or bars), at most ConsoleNameMost bytes.
 enum { ConsoleNamePort = 1027, ConsoleNameMost = 64 };
-bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& error);
+// serial is optional. Only its digest is kept by the server.
+bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& serial, std::string& error);
 // Shows text (ASCII; anything else becomes '?') in a notification on the
 // console's screen, through the JRPC2 plugin on its debug monitor (xbdm).
 // False, with why in error, when xbdm doesn't answer or JRPC2 isn't loaded.

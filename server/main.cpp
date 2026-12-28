@@ -16,6 +16,7 @@
 #include "backup.h"
 #include "compress.h"
 #include "config.h"
+#include "console_identity.h"
 #include "discmap.h"
 #include "discs.h"
 #include "health.h"
@@ -23,6 +24,7 @@
 #include "guests.h"
 #include "picture.h"
 #include "saves.h"
+#include "stats.h"
 #include "sync.h"
 #include "installed.h"
 #include "party.h"
@@ -170,10 +172,12 @@ struct Options {
     bool wake;
     std::string wakeMac;
     // Game saves (SaveLoop): backed up after each game, keeping the newest
-    // so many of each game; saveDelay: seconds after the console is back in Aurora.
+    // so many of each game from each console; saveDelay: seconds after the
+    // console is back in Aurora; saveRetry: seconds after a backup that
+    // failed, for its one more try.
     bool saveBackup;
     int saveKeep;
-    double saveDelay;
+    double saveDelay, saveRetry;
     // Saves follow the profile (FollowConsole): newer saves of a profile go
     // onto a console that has that profile when it's in Aurora.
     bool saveFollow;
@@ -181,12 +185,21 @@ struct Options {
     // this computer's key there (kept protected like the passwords), and its
     // device id and name there. No key: no sync.
     std::string syncUrl, syncKey, syncId, syncName;
+    // Anonymous usage statistics (StatsLoop, stats.h): "" until the user was
+    // asked, then "yes" or "no"; the random install id (only while yes); and
+    // the statistics Worker's address (--stats-url for the tests).
+    std::string statsShare, statsId, statsUrl;
     std::string xboxUnity;  // XboxUnity's API (see titleupdates.h); --xboxunity for the tests.
+    // Microsoft's servers that still have each title's icon (see GodArt):
+    // download.xbox.com's address, then image.xboxlive.com's after a ;, or
+    // one for both; --xbox-images for the tests ("" for none).
+    std::string xboxImages;
     // Title updates looked for by themselves (TuAutoLoop): each game here on
     // XboxUnity and each console checked about once a day, the first time
-    // tuAutoDelay seconds after the server started.
+    // tuAutoDelay seconds after the server started; one that failed is
+    // tried again tuAutoRetry seconds later (an hour; less only for the tests).
     bool tuAuto;
-    double tuAutoDelay;
+    double tuAutoDelay, tuAutoRetry;
     // How a console the dashboard sets nothing for gets each game (see TileChoice): folder, god or none.
     std::string tileMode;
     Options() : ftpUser("xboxftp"), ftpPassword("xboxftp"), xboxFolder(DefaultXboxFolder), aurora("/Hdd1/Apps/Aurora"), webAddress("127.0.0.1"),
@@ -196,8 +209,9 @@ struct Options {
                 skipInstalled(true), installedFolders("/Hdd1/Games"), auroraScripts(true), restartAurora(true), tidyAurora(false), autoProfiles(true),
                 pluginSet("NetISO.xex, NetIsoTiles.xex, xbdm.xex, AutoDNS.xex, JRPC2.xex"),
                 auroraWebUser("xboxhttp"), auroraWebPassword("xboxhttp"), auroraWebPort(9999), followAddress(true), keepAwake(true), autoOffMinutes(0), xbdmPort(XbdmPort),
-                namePort(ConsoleNamePort), showName(true), wake(true), saveBackup(true), saveKeep(10), saveDelay(10), saveFollow(true),
-                xboxUnity("https://xboxunity.net/Resources/Lib"), tuAuto(true), tuAutoDelay(300), tileMode("folder") {}
+                namePort(ConsoleNamePort), showName(true), wake(true), saveBackup(true), saveKeep(10), saveDelay(10), saveRetry(60), saveFollow(true),
+                statsUrl("https://netdisc360-stats.isdahl.workers.dev"), xboxUnity("https://xboxunity.net/Resources/Lib"), xboxImages("http://download.xbox.com;http://image.xboxlive.com"),
+                tuAuto(true), tuAutoDelay(300), tuAutoRetry(3600), tileMode("folder") {}
 };
 // The dashboard changes the settings while the server runs, so they're read
 // with Current() (a copy) and changed under SettingsLock.
@@ -726,7 +740,8 @@ struct Console {
     std::atomic<bool> recheck;
     // Its own name and fixed id (see ConsoleName in aurora.h; "" until read),
     // under ConsoleLock, and when NamesLoop last tried (Now() milliseconds).
-    std::string name, id;
+    std::string name;
+    consoleid::Identity identity;
     std::atomic<long long> nameAt;
     // This server's FTP sessions with it now (see Busy): Aurora is never
     // restarted while one is open (see SafeToRestart).
@@ -751,9 +766,11 @@ struct Console {
     // A game started from the dashboard (StartOn), until it's seen back in
     // Aurora: when (Now() milliseconds; 0: none), and whether Aurora's FTP
     // server stopped answering since, as it does while a game runs (see
-    // FollowLaunch).
+    // FollowLaunch). Its listed name, under ConsoleLock: its saves are backed
+    // up once it ends.
     std::atomic<long long> launchedAt;
     std::atomic<bool> launchLeft;
+    std::string launchedGame;
     // Its Games on Demand tiles (see GodTiles): their game folders in
     // GodHome, by the listed name of their disc (lower case), and the
     // packages of NetDisc360's that it has.
@@ -781,12 +798,18 @@ struct Console {
         dbListedAt[0]=dbListedAt[1]=0;
         for(int i=0;i<RateSeconds;++i) { rate[i]=0; rateSecond[i]=-1; }
     }
+    // Under ConsoleLock. A forgotten console shows up again when it returns.
+    bool Forgotten() const { return hiddenAt!=-2 && seenAt<=hiddenAt && !connections; }
     double RateAt(long long second) const { return rateSecond[second%RateSeconds]==second ? rate[second%RateSeconds] : 0; }
 };
 std::mutex ConsoleLock;  // Taken before SettingsLock when both are.
 std::vector<Console*> Consoles;  // Never removed, so a Console* stays valid.
 double Peak;             // The most sent to all consoles together in a second, under ConsoleLock.
 long long RateSecond=-1; // The latest second counted, under ConsoleLock.
+
+// Keep what we learned even when media sharing is off after a restart.
+struct KnownConsole { std::string address; long long seen; std::string name; consoleid::Identity identity; };
+std::vector<KnownConsole> Known;  // Under SettingsLock.
 
 // The console at address, added the first time it shows up; NULL for this PC
 // (the push's own connections), unless it was given with --xbox (the tests).
@@ -796,6 +819,13 @@ Console* ConsoleAt(DWORD address, bool* added=NULL) {
     std::lock_guard<std::mutex> hold(ConsoleLock);
     for(size_t i=0;i<Consoles.size();++i) if(Consoles[i]->address==address) return Consoles[i];
     Consoles.push_back(new Console(address));
+    {
+        std::lock_guard<std::mutex> settings(SettingsLock);
+        for(const auto& saved:Known) if(saved.address==Consoles.back()->text) {
+            Consoles.back()->identity=saved.identity;
+            break;
+        }
+    }
     if(added) *added=true;
     return Consoles.back();
 }
@@ -832,6 +862,7 @@ std::mutex& FtpLockFor(DWORD address) {
     return *m;
 }
 void QueueSaves(DWORD address, const std::string& game);
+bool CopyingTo(DWORD address);
 void SyncSoon();
 void FollowStep();
 void FollowSoon(DWORD address);
@@ -839,12 +870,6 @@ void FollowAllSoon();
 void SyncJson(::web::Json& j, const struct Options& o);
 void ConflictsJson(::web::Json& j);
 void RefreshWake(const Console& console, FtpClient& ftp, const Options& o);
-
-// A console that has used the server, kept in the settings file so the
-// dashboard knows it after a restart, with its own name and id as last read
-// (see ConsoleName in aurora.h; "" if never).
-struct KnownConsole { std::string address; long long seen; std::string id, name; };
-std::vector<KnownConsole> Known;  // Under SettingsLock.
 
 // How a console gets each game, as its "Games on this console" on the
 // dashboard says: folder, a game folder in xboxFolder (Hdd1:\NetISO), as
@@ -1523,9 +1548,10 @@ void AutoOff(Console& c, const Options& o) {
 // told by Aurora's FTP server: tried (without logging in) FirstProbeSeconds
 // after the start, then every GameProbeSeconds, it stops answering once the
 // game runs, and answers again back in Aurora. Then what's installed on the
-// console and its title updates are looked at again (Console::recheck). A
-// start whose game never seemed to run (one quit within GameProbeSeconds, or
-// one that didn't start) counts as back after LaunchGiveUpSeconds.
+// console and its title updates are looked at again (Console::recheck), and
+// the game's saves are backed up as after a game NetISO served. A start
+// whose game never seemed to run (one quit within GameProbeSeconds, or one
+// that didn't start) counts as back after LaunchGiveUpSeconds.
 const double LaunchGiveUpSeconds = 120;
 void FollowLaunch(Console& c, int port) {
     c.probeAt=(long long)((Now()+GameProbeSeconds)*1000);
@@ -1533,12 +1559,20 @@ void FollowLaunch(Console& c, int port) {
     if(!ftp.Greets()) { c.launchLeft=true; return; }
     long long started=c.launchedAt;
     if(!started || (!c.launchLeft && Now()*1000-started<LaunchGiveUpSeconds*1000)) return;
+    // Its saves are queued before it counts as back, so the follow waits for
+    // that backup (see FollowStep).
+    if(c.launchLeft) {
+        std::string game;
+        { std::lock_guard<std::mutex> hold(ConsoleLock); game=c.launchedGame; }
+        QueueSaves(c.address,game);
+    }
     c.launchedAt=0;
     c.ftp=2;
     c.recheck=true;
     if(c.launchLeft) {
         XboxLog(c,"back in Aurora after the game started from the dashboard (its FTP server answers).");
         LastPlayEnded(c.text,UnixAt(started/1000.0),Now()-started/1000.0);
+        FollowSoon(c.address);
     }
 }
 
@@ -1650,6 +1684,11 @@ void AuroraLoop() {
             c.probeAt=(long long)((Now()+GameProbeSeconds)*1000);
             FtpClient ftp(c.address,port,"","",3);
             if(!ftp.Greets()) continue;
+            // Its saves are queued before it counts as in Aurora, so the
+            // follow waits for that backup (see FollowStep).
+            std::string mounted;
+            { std::lock_guard<std::mutex> hold(ConsoleLock); mounted=c.mounted; }
+            QueueSaves(c.address,mounted);
             c.sentInAurora=c.sent.load();
             c.inAurora=true;
             c.ftp=2;
@@ -1660,8 +1699,6 @@ void AuroraLoop() {
             GuestStatsSoon(c.text,20);
             c.gameEndedAt=(long long)(Now()*1000);
             XboxEvent(c,EventXbox,"Back in Aurora after "+game,std::string(c.text)+" is back in Aurora after "+game);
-            { std::lock_guard<std::mutex> hold(ConsoleLock); game=c.mounted; }
-            QueueSaves(c.address,game);
             FollowSoon(c.address);
         }
         Sleep(1000);
@@ -1769,11 +1806,17 @@ void BackOnline(Console& c, const char* how) {
 // NameEverySeconds besides, so a name changed on the console shows.
 const double NameEverySeconds = 600, NameRetrySeconds = 60;
 bool LookName(Console& c, const Options& o) {
-    std::string name, id, error;
+    std::string name, id, serial, error;
     c.nameAt=(long long)(Now()*1000);
-    if(!ConsoleName(c.address,o.namePort,name,id,error)) return false;
+    if(!ConsoleName(c.address,o.namePort,name,id,serial,error)) return false;
+    if(!serial.empty()) serial=web::Sha256Hex("NetDisc360/serial/v1"+serial);
     std::string was;
-    { std::lock_guard<std::mutex> hold(ConsoleLock); was=c.name; c.name=name; c.id=id; }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        c.identity.Media(id,serial);
+        if(name.empty()) return false;
+        was=c.name; c.name=name;
+    }
     if(was!=name) XboxLog(c,"its own name (Console Settings on it) is %s.",name.c_str());
     return true;
 }
@@ -1873,6 +1916,7 @@ void RateLoop() {
                     c.rate[second%RateSeconds]=rate; c.rateSecond[second%RateSeconds]=second;
                     total+=rate;
                 }
+                stats::AddStreamed((unsigned long long)total);
                 Peak=std::max(Peak,total);
                 RateSecond=second;
             }
@@ -1944,7 +1988,9 @@ public:
             DWORD index=DWORD((request[6]<<8)|request[7]);
             U64 offset=(U64(Read32(request+8))<<32)|Read32(request+12);
             DWORD length=Read32(request+16);
-            if(verbose_) Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
+            if(command!=Ping) expectingAdapter_=false;
+            if(verbose_ && !(command==Ping && index==consoleping::Adapter))
+                Log("%s: command %d, index %u, offset %llu, length %u",peer_,command,index,(unsigned long long)offset,length);
             // NetDiscParty.xex's own: it isn't the console's disc drive, so
             // its connection doesn't count as one (Attach).
             if(command==PartyWait || command==PartySpinAsk || command==PartySignIn || command==PartyEditAsk || command==PartyJobAsk) {
@@ -2107,7 +2153,20 @@ private:
     }
     bool Handle(int command, DWORD index, U64 offset, DWORD length) {
         switch(command) {
-        case Ping: return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        case Ping: {
+            if(index==consoleping::Probe && offset==consoleping::Version && !length && !identified_) {
+                expectingAdapter_=true;
+                return SendAll(reinterpret_cast<const unsigned char*>(consoleping::Accept),8);
+            }
+            if(expectingAdapter_ && console_ && index==consoleping::Adapter && !length && offset && offset!=~U64(0)) {
+                std::string token=Lower(Hex8(DWORD(offset>>32))+Hex8(DWORD(offset)));
+                std::lock_guard<std::mutex> hold(ConsoleLock);
+                if(console_->identity.SetAdapter(token)) console_->nameAt=0;
+                identified_=true;
+            }
+            expectingAdapter_=false;
+            return SendAll(reinterpret_cast<const unsigned char*>("ISVRokOK"),8);
+        }
         case GetIsoSize: {
             unsigned char reply[8];
             Write32(reply,iso_.IsOpen() ? DWORD(iso_.Size()/IsvrSector) : 0); Write32(reply+4,IsvrSector);
@@ -2188,7 +2247,7 @@ private:
         mounted_=found->name; mountedTitle_=found->titleId; pastEnd_=false;
         readSinceMount_=0; playPending_=console_!=NULL;
         Mounted();
-        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; }
+        if(console_) { console_->inAurora=false; console_->probeAt=(long long)((Now()+FirstProbeSeconds)*1000); ++GameStarts; stats::AddStart(); }
         if(!quiet_) {
             if(found->kind==DiscIso && iso_.Note()=="ISO") Log("%s: mounted %s.",peer_,found->name.c_str());
             else Log("%s: mounted %s (%s).",peer_,found->name.c_str(),iso_.Note().c_str());
@@ -2224,6 +2283,7 @@ private:
     bool playPending_=false;  // The mount isn't counted as a play yet.
     std::vector<unsigned char> buffer_;
     bool pastEnd_;  // A read past the end of this mount was logged.
+    bool expectingAdapter_=false, identified_=false;
 };
 
 // Connections at once from one address. A console uses a few (NetISO, a
@@ -2298,6 +2358,21 @@ const char FilterNetIsoBefore[] =  // As servers before the install disc filter 
     "   local directory = '\\\\' .. string.lower(Content.Directory or '')\n"
     "   return string.find(directory, '\\\\netiso\\\\', 1, true) ~= nil and string.find(directory, '\\\\netiso\\\\netiso sync', 1, true) == nil\n"
     "end";
+// As the first servers wrote it, when the project was "NetISO for Aurora".
+const char FilterNetIsoFirst[] =
+    "function GameListFilterXbox360(Content)\n"
+    "   -- Add only legit xbox 360 games\n"
+    "   return Content.Group == ContentGroup.Xbox360 or GameListFilterNetIso(Content)\n"
+    "end\n"
+    "\n"
+    "-- NetISO for Aurora: the game launchers in Hdd1:\\NetISO play retail discs\n"
+    "-- from the NetISO server, so they count as Xbox 360 games here. Aurora files\n"
+    "-- them as Unsigned because they aren't retail-signed. The NetISO Sync app\n"
+    "-- itself stays out.\n"
+    "function GameListFilterNetIso(Content)\n"
+    "   local directory = '\\\\' .. string.lower(Content.Directory or '')\n"
+    "   return string.find(directory, '\\\\netiso\\\\', 1, true) ~= nil and string.find(directory, '\\\\netiso\\\\netiso sync', 1, true) == nil\n"
+    "end";
 // As servers before the NetDisc360 folders wrote it; the server knew its own
 // edit by these exact words, so they keep the name as it was then ("NetDisc 360").
 const char FilterNetIso[] =
@@ -2365,9 +2440,9 @@ void GuardFilter(const Console& console, FtpClient& ftp, bool announce, const Op
         return;
     }
     // An earlier server's edit gets this one's, without a new backup.
-    const char* const earlier[]={FilterNetIso,FilterNetIsoBefore};
+    const char* const earlier[]={FilterNetIso,FilterNetIsoBefore,FilterNetIsoFirst};
     size_t at;
-    for(int k=0;k<2;++k) {
+    for(size_t k=0;k<sizeof(earlier)/sizeof(earlier[0]);++k) {
         std::string before=Lines(earlier[k],crlf);
         at=text.find(before);
         if(at==std::string::npos) continue;
@@ -2830,64 +2905,263 @@ bool DeleteTree(FtpClient& ftp, const std::string& folder, int depth, std::strin
 std::string ConsolePath(const std::string& ftpPath);
 std::string SizeText(U64 n);
 
-// Makes the package of a game folder's tile (its default.xex) in god.
-// What the Xbox home shows of a Games on Demand tile: its header's name and
-// icon. The name is Aurora's for the title (the game's own, as Aurora lists
-// its folder tile or package), else XboxUnity's, else the ISO's without its
-// release tags; the icon is XboxUnity's, the one Aurora shows. Each title is
-// asked of XboxUnity once while the server runs, and not at all for
-// GodArtRetrySeconds after it couldn't be reached.
-struct GodArt { std::string name; std::vector<unsigned char> icon; };
+// What the Xbox home shows of a Games on Demand package, a tile's (see
+// GodTiles) or a game copied there (CopyGame): its header's name and icon.
+// The name is the display name in the header of the game's own Games on
+// Demand package here, if it is one, else Aurora's for the title (the game's
+// own, as Aurora lists its folder tile or package), else XboxUnity's, else
+// the ISO's without its release tags. The icon is the one in that header,
+// else Microsoft's (the title's marketplace tile on download.xbox.com, else
+// its icon on image.xboxlive.com: 64x64 PNGs, there while XboxUnity has its
+// outages), else XboxUnity's, the one Aurora shows. What the sites said is
+// kept in memory and next to the settings (Art\<Title ID>\art.ini and
+// icon.png), so a restart doesn't ask again, and an icon or name once found
+// stays while the sites are down. A title no site had an icon for (or
+// XboxUnity a name for) is asked about again after ArtNoneSeconds; a site
+// that couldn't be reached is left alone for GodArtRetrySeconds.
+//
+// nameSure and iconSure: whether the name and icon are what the sources
+// said. False when a source that might have given one didn't answer (it's
+// down, or left alone for now): a package on the console then keeps its own
+// (see KeepTileArt), as XboxUnity's outages took the icons off the tiles.
+// wantIcon, wantName: a site would have been asked for the icon, or the
+// name, but GodArtFor was told to stay off the network (a push asks later,
+// see LookUpWantedArt). named: the name is a source's (the header's,
+// Aurora's or XboxUnity's), not the listed name made friendly.
+struct GodArt {
+    std::string name; std::vector<unsigned char> icon;
+    bool nameSure, iconSure, wantIcon, wantName, named;
+    GodArt() : nameSure(true), iconSure(true), wantIcon(false), wantName(false), named(false) {}
+};
+// What a push wanted from the sites for a title (by Title ID): its listed
+// name, and whether its icon, its name or both.
+struct WantedArt {
+    std::string listed; bool icon, name;
+    WantedArt() : icon(false), name(false) {}
+};
+typedef std::map<DWORD,WantedArt> ArtWants;
+void WantArt(ArtWants& wants, DWORD titleId, const std::string& listed, const GodArt& art) {
+    if(!art.wantIcon && !art.wantName) return;
+    WantedArt& w=wants[titleId];
+    if(w.listed.empty()) w.listed=listed;
+    w.icon=w.icon || art.wantIcon;
+    w.name=w.name || art.wantName;
+}
+// What the sites said of a title: XboxUnity's name (empty: it has none) and
+// the icon one of them had (empty: none had), each with when (time(); 0: not yet).
+struct ArtAnswer {
+    std::string name; std::vector<unsigned char> icon;
+    long long namedAt, iconAt;
+    ArtAnswer() : namedAt(0), iconAt(0) {}
+};
 std::mutex GodArtLock;
-std::map<DWORD,GodArt> UnityArt;            // Titles XboxUnity answered for.
-std::map<DWORD,std::string> AuroraTitles;   // Aurora's names, from consoles' content.db.
-time_t UnityDownAt=0;
-const double GodArtRetrySeconds=600;
+std::map<DWORD,ArtAnswer> ArtAnswers;         // By Title ID, from disk the first time (KnownArt).
+std::map<DWORD,std::string> AuroraTitles;     // Aurora's names, from consoles' content.db.
+std::map<std::string,time_t> ArtSiteDownAt;   // By site: when it last couldn't be reached.
+const double GodArtRetrySeconds=600, ArtNoneSeconds=7*24*3600;
 extern const char AuroraContentDb[];
 
-// XboxUnity's name and icon of a title; false if it couldn't be reached.
-bool AskUnityArt(const Options& o, DWORD titleId, GodArt& art) {
+// A PNG that a package header's thumbnail (0x4000 bytes) holds.
+bool FitsGodHeader(const std::string& png) { return png.size()>8 && png.size()<=0x4000 && !memcmp(png.data(),"\x89PNG\r\n\x1a\n",8); }
+
+std::string ArtFolder(const Options& o) { return o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"Art"; }
+
+// ArtAnswers' entry for titleId, read from disk the first time; under GodArtLock.
+// art.ini says when an icon was found (icon=, in icon.png) or when every site
+// said there's none (noicon=). An icon.png that's gone or can't be read is
+// no answer at all, never "none": the sites are asked again, and while
+// they're down a tile keeps the icon it has (see KeepTileArt).
+ArtAnswer& KnownArt(const Options& o, DWORD titleId) {
+    std::map<DWORD,ArtAnswer>::iterator known=ArtAnswers.find(titleId);
+    if(known!=ArtAnswers.end()) return known->second;
+    ArtAnswer& a=ArtAnswers[titleId];
+    std::string folder=ArtFolder(o)+"/"+Hex8(titleId), png;
+    config::File kept;
+    if(ArtFolder(o).empty() || !kept.Load(folder+"/art.ini")) return a;
+    a.name=kept.Get("name"); a.namedAt=kept.Number("named",0);
+    long long found=kept.Number("icon",0), none=kept.Number("noicon",0);
+    if(found && config::ReadFile(folder+"/icon.png",png,0x4000) && FitsGodHeader(png)) { a.icon.assign(png.begin(),png.end()); a.iconAt=found; }
+    else if(!found) a.iconAt=none;
+    return a;
+}
+
+// Keeps a, what the sites said of titleId, on disk; under GodArtLock.
+void KeepArt(const Options& o, DWORD titleId, const ArtAnswer& a) {
+    std::string root=ArtFolder(o), folder=root+"/"+Hex8(titleId);
+    if(root.empty()) return;
+    config::MakeFolder(root); config::MakeFolder(folder);
+    bool kept=true;
+    if(!a.icon.empty()) kept=config::WriteFile(folder+"/icon.png",std::string(a.icon.begin(),a.icon.end()),false);
+    else if(a.iconAt) config::RemoveFile(folder+"/icon.png");  // None now: not one an older answer left.
+    config::File file;
+    if(a.namedAt) { file.Set("name",a.name); file.Set("named",std::to_string(a.namedAt)); }
+    if(a.iconAt && kept) file.Set(a.icon.empty() ? "noicon" : "icon",std::to_string(a.iconAt));
+    if(!file.Save(folder+"/art.ini") || !kept) Log("Couldn't keep the name and icon of %s in %s.",Hex8(titleId).c_str(),folder.c_str());
+}
+
+// Whether a site may be asked: not for GodArtRetrySeconds after it couldn't be reached.
+bool ArtSiteUp(const std::string& site) {
+    std::lock_guard<std::mutex> hold(GodArtLock);
+    std::map<std::string,time_t>::const_iterator down=ArtSiteDownAt.find(site);
+    return down==ArtSiteDownAt.end() || difftime(time(NULL),down->second)>=GodArtRetrySeconds;
+}
+void ArtSiteAnswered(const std::string& site, bool answered) {
+    std::lock_guard<std::mutex> hold(GodArtLock);
+    if(answered) ArtSiteDownAt.erase(site);
+    else ArtSiteDownAt[site]=time(NULL);
+}
+
+// Where a title's icon is asked for, in turn: each site's name and address.
+// Options::xboxImages has Microsoft's two (or one for both, or none).
+std::vector<std::pair<std::string,std::string> > IconSources(const Options& o, DWORD titleId) {
+    std::vector<std::pair<std::string,std::string> > out;
+    std::string tiles=o.xboxImages, icons=o.xboxImages;
+    size_t cut=o.xboxImages.find(';');
+    if(cut!=std::string::npos) { tiles=o.xboxImages.substr(0,cut); icons=o.xboxImages.substr(cut+1); }
+    // The Title ID in lower case: download.xbox.com has no tile.png for one in upper case.
+    std::string id=Lower(Hex8(titleId));
+    if(!tiles.empty()) out.push_back(std::make_pair(std::string("download.xbox.com"),tiles+"/content/images/66acd000-77fe-1000-9115-d802"+id+"/1033/tile.png"));
+    if(!icons.empty()) out.push_back(std::make_pair(std::string("image.xboxlive.com"),icons+"/global/t."+id+"/icon/0/8000"));
+    if(!o.xboxUnity.empty()) out.push_back(std::make_pair(std::string("XboxUnity"),o.xboxUnity+"/Icon.php?tid="+Hex8(titleId)));
+    return out;
+}
+
+// What a site said of a title's icon: IconFound (in icon); IconNone, as it
+// has none that fits (it said 404, gave nothing, or a PNG too big for a
+// header); IconUnclear, as it gave what isn't an icon at all (a page about
+// an error), which says nothing of the title but that the site is there;
+// IconDown, as it couldn't be asked.
+enum IconAnswer { IconFound, IconNone, IconUnclear, IconDown };
+IconAnswer AskIcon(const std::string& site, const std::string& url, std::vector<unsigned char>& icon) {
     std::string body, file, error;
-    if(!tu::Get(o.xboxUnity+"/TitleList.php?page=0&count=10&search="+Hex8(titleId)+"&sort=3&direction=1&category=0&filter=0",body,1<<20,file,error)) {
-        Log("XboxUnity didn't answer for the name of %08X: %s",unsigned(titleId),error.c_str());
+    tu::Failure failure=tu::Fine;
+    if(!tu::Get(url,body,1<<20,file,error,0,site,&failure)) {
+        if(failure==tu::NotThere) return IconNone;
+        Log("%s didn't answer for an icon (%s): %s",site.c_str(),url.c_str(),error.c_str());
+        return IconDown;
+    }
+    if(FitsGodHeader(body)) { icon.assign(body.begin(),body.end()); return IconFound; }
+    if(body.empty() || (body.size()>8 && !memcmp(body.data(),"\x89PNG\r\n\x1a\n",8))) return IconNone;
+    Log("%s answered with what isn't an icon (%s).",site.c_str(),url.c_str());
+    return IconUnclear;
+}
+
+// XboxUnity's name of a title (empty if it lists none); false if it couldn't be asked.
+bool AskUnityName(const Options& o, DWORD titleId, std::string& name) {
+    std::string body, file, error;
+    web::Value v;
+    if(!tu::Get(o.xboxUnity+"/TitleList.php?page=0&count=10&search="+Hex8(titleId)+"&sort=3&direction=1&category=0&filter=0",body,1<<20,file,error) ||
+       !web::Parse(body,v) || v.type!=web::Value::Object) {
+        Log("XboxUnity didn't answer for the name of %08X: %s",unsigned(titleId),error.empty() ? "its answer isn't a list of titles" : error.c_str());
         return false;
     }
-    web::Value v;
-    const web::Value* items=web::Parse(body,v) && v.type==web::Value::Object ? v.Get("Items") : NULL;
-    for(size_t i=0;items && items->type==web::Value::Array && i<items->items.size() && art.name.empty();++i) {
+    name.clear();
+    const web::Value* items=v.Get("Items");
+    for(size_t i=0;items && items->type==web::Value::Array && i<items->items.size() && name.empty();++i) {
         const web::Value* id=items->items[i].Get("TitleID");
-        const web::Value* name=items->items[i].Get("Name");
-        if(id && id->type==web::Value::String && !_stricmp(id->text.c_str(),Hex8(titleId).c_str()) && name && name->type==web::Value::String) art.name=name->text;
+        const web::Value* found=items->items[i].Get("Name");
+        if(id && id->type==web::Value::String && !_stricmp(id->text.c_str(),Hex8(titleId).c_str()) && found && found->type==web::Value::String) name=found->text;
     }
-    // A PNG, which the header's 0x4000 bytes hold; XboxUnity has no icon for some titles.
-    std::vector<unsigned char> icon;
-    if(tu::Get(o.xboxUnity+"/Icon.php?tid="+Hex8(titleId),body,1<<20,file,error) && body.size()>8 && body.size()<=0x4000 && !memcmp(body.data(),"\x89PNG\r\n\x1a\n",8))
-        art.icon.assign(body.begin(),body.end());
     return true;
 }
 
-// The name and icon a tile of titleId gets; listed is its listed name.
-GodArt GodArtFor(const Options& o, DWORD titleId, const std::string& listed) {
+// The name and icon in the header of the game's own Games on Demand package
+// here (the one listed as listed); the icon also from another of the title's.
+void LibraryGodArt(DWORD titleId, const std::string& listed, std::string& name, std::vector<unsigned char>& icon) {
+    std::string own, other;
+    {
+        std::lock_guard<std::mutex> hold(GamesListLock);
+        for(size_t i=0;i<GamesList.size();++i) {
+            const IsoFile& g=GamesList[i];
+            if(g.kind!=DiscGod || g.titleId!=titleId) continue;
+            if(!_stricmp(g.name.c_str(),listed.c_str())) own=g.path;
+            else if(other.empty()) other=g.path;
+        }
+    }
+    std::string ownName, otherName;
+    std::vector<unsigned char> otherIcon;
+    if(!own.empty()) GodHeaderArt(own,ownName,icon);
+    if(icon.empty() && !other.empty() && GodHeaderArt(other,otherName,otherIcon)) icon=otherIcon;
+    name=ownName;
+}
+
+// The name and icon a package of titleId gets; listed is the game's listed
+// name. Without named, the icon alone (no site is asked for a name). Without
+// online, no site is asked at all (a push, which holds the console's FTP
+// while it runs): the art cache, the library's own package and Aurora's
+// names only, and wantIcon and wantName say what a site would have been asked for.
+GodArt GodArtFor(const Options& o, DWORD titleId, const std::string& listed, bool named = true, bool online = true) {
     GodArt art;
-    bool ask=false;
+    std::string own, aurora;
+    LibraryGodArt(titleId,listed,own,art.icon);
+    ArtAnswer known;
     {
         std::lock_guard<std::mutex> hold(GodArtLock);
-        std::map<DWORD,GodArt>::const_iterator known=UnityArt.find(titleId);
-        if(known!=UnityArt.end()) art=known->second;
-        else ask=!o.xboxUnity.empty() && (!UnityDownAt || difftime(time(NULL),UnityDownAt)>=GodArtRetrySeconds);
+        known=KnownArt(o,titleId);
+        std::map<DWORD,std::string>::const_iterator a=AuroraTitles.find(titleId);
+        if(a!=AuroraTitles.end()) aurora=a->second;
     }
-    if(ask) {
-        GodArt asked;
-        bool answered=AskUnityArt(o,titleId,asked);
+    long long now=(long long)time(NULL);
+    bool newIcon=false, newName=false;
+    if(art.icon.empty() && !known.icon.empty()) art.icon=known.icon;
+    else if(art.icon.empty() && !(known.iconAt && now-known.iconAt<(long long)ArtNoneSeconds)) {
+        std::vector<std::pair<std::string,std::string> > sources=IconSources(o,titleId);
+        bool asked=false;
+        for(size_t i=0;i<sources.size() && art.icon.empty();++i) {
+            const std::string& site=sources[i].first;
+            if(!ArtSiteUp(site) || !ArtSiteUp(site+" icons")) { art.iconSure=false; continue; }
+            if(!online) { art.iconSure=false; art.wantIcon=true; break; }
+            IconAnswer answer=AskIcon(site,sources[i].second,art.icon);
+            // A site that gave a page that isn't an icon (an error page, a
+            // captive portal's) is there, but left alone for icons only, as
+            // XboxUnity's names come from it too.
+            ArtSiteAnswered(site,answer!=IconDown);
+            ArtSiteAnswered(site+" icons",answer!=IconUnclear && answer!=IconDown);
+            if(answer==IconFound || answer==IconNone) asked=true;
+            else art.iconSure=false;
+        }
+        // Kept once found, or once every site said it has none.
+        if(!art.icon.empty()) art.iconSure=true;
+        if(!art.icon.empty() || (asked && art.iconSure)) { known.icon=art.icon; known.iconAt=now; newIcon=true; }
+    }
+    if(!named) {}  // The icon alone.
+    else if(!own.empty()) art.name=own;
+    else if(!aurora.empty()) art.name=aurora;
+    else if(o.xboxUnity.empty() || (known.namedAt && (!known.name.empty() || now-known.namedAt<(long long)ArtNoneSeconds))) art.name=known.name;
+    else {
+        std::string name;
+        bool up=ArtSiteUp("XboxUnity"), answered=false;
+        if(up && !online) art.wantName=true;
+        else if(up) { answered=AskUnityName(o,titleId,name); ArtSiteAnswered("XboxUnity",answered); }
+        if(answered) { known.name=name; known.namedAt=now; newName=true; }
+        else art.nameSure=false;
+        art.name=known.name;
+    }
+    art.named=!art.name.empty();
+    if(newIcon || newName) {
         std::lock_guard<std::mutex> hold(GodArtLock);
-        if(answered) { UnityArt[titleId]=asked; art=asked; UnityDownAt=0; }
-        else UnityDownAt=time(NULL);
+        ArtAnswer& kept=KnownArt(o,titleId);
+        if(newIcon) { kept.icon=known.icon; kept.iconAt=known.iconAt; }
+        if(newName) { kept.name=known.name; kept.namedAt=known.namedAt; }
+        KeepArt(o,titleId,kept);
     }
-    std::lock_guard<std::mutex> hold(GodArtLock);
-    std::map<DWORD,std::string>::const_iterator aurora=AuroraTitles.find(titleId);
-    if(aurora!=AuroraTitles.end()) art.name=aurora->second;
-    if(art.name.empty()) { char friendly[512]; FriendlyGameName(listed.c_str(),friendly,sizeof(friendly)); art.name=config::ToUtf8(friendly); }
+    if(named && art.name.empty()) { char friendly[512]; FriendlyGameName(listed.c_str(),friendly,sizeof(friendly)); art.name=config::ToUtf8(friendly); }
     return art;
+}
+
+// For the icon and name no source answered for (see GodArt), those of the
+// tile's header on the console (at header; there: the packages it has), so
+// a site that's down never takes them off the Xbox home. False if that
+// header couldn't be read: the tile is then left as it is for now.
+bool KeepTileArt(FtpClient& ftp, const std::string& header, const std::set<std::string>& there, GodArt& art) {
+    std::vector<unsigned char> head, icon;
+    std::string name;
+    if((art.iconSure && art.nameSure) || !there.count(Lower(header))) return true;
+    if(!ftp.RetrieveHead(header.c_str(),head,GodArtBytes)) return false;
+    if(!GodHeaderArt(head.data(),head.size(),name,icon)) return true;  // Not a package's header: nothing to keep.
+    if(!art.iconSure && art.icon.empty()) art.icon=icon;
+    if(!art.nameSure && !name.empty()) art.name=name;
+    return true;
 }
 
 // Reads Aurora's names of the titles on the console from its content.db, for
@@ -2912,6 +3186,7 @@ void ReadAuroraTitles(FtpClient& ftp, const Options& o) {
     for(std::map<DWORD,std::string>::const_iterator i=found.begin();i!=found.end();++i) AuroraTitles[i->first]=i->second;
 }
 
+// Makes the package of a game folder's tile (its default.xex) in god.
 bool MakeGodTile(const std::vector<unsigned char>& xex, const std::string& folder, const std::string& title,
                  const std::vector<unsigned char>& icon, IsoReader& reader, GodPackage& god, std::string& error) {
     DWORD titleId=0, mediaId=0; int disc=0;
@@ -2932,9 +3207,11 @@ bool MakeGodTile(const std::vector<unsigned char>& xex, const std::string& folde
 // there as made here is written, its Data file first and its header last, so
 // a package cut short is never listed; NetDisc360's packages (had) of games
 // without a folder there are deleted. changed counts both; false if any
-// couldn't be, which the next push tries again.
+// couldn't be, which the next push tries again. Their icons and names come
+// from what's known here (see GodArtFor's online); those a site would have
+// to be asked for go in wants.
 bool GodTiles(const Console& console, FtpClient& ftp, const Options& o, const std::vector<std::pair<std::string,std::string> >& tiles,
-              const std::map<std::string,std::vector<unsigned char> >& launchers, const std::vector<InstalledGame>& had, int& changed) {
+              const std::map<std::string,std::vector<unsigned char> >& launchers, const std::vector<InstalledGame>& had, int& changed, ArtWants& wants) {
     changed=0;
     bool ok=true;
     std::string content=GodContent(o);
@@ -2953,12 +3230,21 @@ bool GodTiles(const Console& console, FtpClient& ftp, const Options& o, const st
         DWORD titleId=0, mediaId=0; int disc=0;
         GodArt art;
         if(xex.size()>=24 && XexIds(&xex[0],DWORD(xex.size()),titleId,mediaId,disc) && titleId) {
-            art=GodArtFor(o,titleId,tiles[i].first);
+            art=GodArtFor(o,titleId,tiles[i].first,true,false);
+            WantArt(wants,titleId,tiles[i].first,art);
             // Each disc of a set its own name, as the Xbox home lists each.
             DWORD info=ExecutionInfoOffset(&xex[0],DWORD(xex.size()));
             std::string number="disc "+std::to_string(disc);
             if(info && info+ExecutionInfoSize<=xex.size() && xex[info+19]>1 && disc>0 && Lower(art.name).find(number)==std::string::npos)
                 art.name+=" (Disc "+std::to_string(disc)+")";
+            std::string tile=content+"/"+Hex8(titleId)+"/00007000/"+GodTileName(mediaId,disc);
+            if(!KeepTileArt(ftp,tile,there,art)) {
+                // Written now, it would lose the icon or name it has: kept as it is, and looked at again soon.
+                XboxLog(console,"left the Games on Demand tile of %s as it is: its header %s couldn't be read for its icon and name: %s",
+                        WithoutIso(tiles[i].first).c_str(),tile.c_str(),ftp.Error());
+                keep.insert(Lower(tile));
+                ok=false; continue;
+            }
         }
         IsoReader reader; GodPackage god; std::string error;
         if(!MakeGodTile(xex,folder,art.name,art.icon,reader,god,error)) {
@@ -3003,8 +3289,134 @@ bool GodTiles(const Console& console, FtpClient& ftp, const Options& o, const st
     return ok;
 }
 
+// Games copied to the console from here (CopyGame) before their icon could
+// be found, as while XboxUnity was down, get it now: each installed Games on
+// Demand package of a game here whose header is unsigned and has no picture
+// (see GodHeaderIconBlank). Only the header is written again, as the Data
+// files' hashes don't cover the icon; a signed package is never touched.
+// Each header is read once while the server runs (again after a copy writes
+// it), or until its icon is found.
+std::mutex GodIconLock;
+std::set<std::string> GodIconsRead;  // "<console address>|<header's FTP path in lower case>".
+void ForgetGodIcon(const std::string& address, const std::string& header) {
+    std::lock_guard<std::mutex> hold(GodIconLock);
+    GodIconsRead.erase(address+"|"+Lower(header));
+}
+
+// Keeps original, the Games on Demand header at path on the console (at
+// address) that is about to be written over, on this PC next to the art
+// cache (Art\<Title ID>\<address>-<its name>.orig: each console's its own,
+// as another's package of the game has the same name), so it can be put back
+// by hand. False if it couldn't be; file is where it is (or was to be) kept,
+// as Explorer shows it, or empty if there's nowhere to keep it (no --config).
+bool KeepGodHeader(const Options& o, const std::string& address, const std::string& path, const std::vector<unsigned char>& original, std::string& file) {
+    DWORD titleId=0, mediaId=0; int disc=0;
+    std::string root=ArtFolder(o);
+    file.clear();
+    if(root.empty() || !GodIds(original.data(),DWORD(original.size()),titleId,mediaId,disc)) return false;
+    std::string folder=root+"/"+Hex8(titleId);
+    file=folder+"/"+address+"-"+path.substr(path.find_last_of('/')+1)+".orig";
+    config::MakeFolder(root); config::MakeFolder(folder);
+    bool kept=config::WriteFile(file,std::string(original.begin(),original.end()),false);
+#ifdef _WIN32
+    std::replace(file.begin(),file.end(),'/','\\');  // For the user to find.
+#endif
+    return kept;
+}
+
+// Writes header (with the icon put in) at path on the console (at address)
+// over original, the header there, once original is kept on this PC (saved:
+// see KeepGodHeader). One cut short (the connection dropped, the console was
+// switched off) takes the game off the Xbox home, so original is put back
+// then. False, with why in error, if header couldn't be written; lost too
+// when original couldn't be put back either (see GodHeaderLost, also for
+// remade). A header Copy to Xbox can't make again that couldn't be kept
+// here isn't written at all, as only sending a whole game would undo a write
+// cut short: error says what to do, and the next try writes it.
+bool StoreGodHeader(FtpClient& ftp, const Options& o, const std::string& address, const std::string& path, const std::vector<unsigned char>& header,
+                    const std::vector<unsigned char>& original, bool remade, std::string& error, bool& lost, std::string& saved) {
+    lost=false;
+    std::string file;
+    bool kept=KeepGodHeader(o,address,path,original,file);
+    saved=kept ? file : std::string();
+    if(!kept && !file.empty() && !(remade && GodHeaderMadeHere(original))) {
+        error="make room on this PC's drive, or let NetDisc360 write to "+file+": the console's header is kept there first, so it can be put back";
+        return false;
+    }
+    if(ftp.Store(path.c_str(),header.data(),header.size())) return true;
+    error=ftp.Error();
+    lost=!ftp.Store(path.c_str(),original.data(),original.size());
+    return false;
+}
+// What the user is told then, the game being gone from the Xbox home if the
+// header at path was cut short. A package NetDisc360 made of the disc here
+// (remade: Copy to Xbox makes that same package), Copy to Xbox makes again,
+// and as only what's missing is sent, that's the header alone. Another's
+// (iso2god's, or one of another disc of the game) it would send whole: its
+// original header (saved) goes back instead.
+std::string GodHeaderLost(const std::string& game, const std::vector<unsigned char>& original, bool remade, const std::string& saved, const std::string& path) {
+    bool own=GodHeaderMadeHere(original);
+    if(own && remade)
+        return "Copy "+game+" to Xbox again if it's gone from the Xbox home: only what's missing is sent"+(saved.empty() ? std::string() : " (its old header is kept in "+saved+")");
+    if(!saved.empty()) return "Put "+game+"'s old header back if it's gone from the Xbox home: copy "+saved+" to the console as "+path;
+    return "Copy "+game+" to Xbox again if it's gone from the Xbox home: all of it is sent again"+(own ? "" : ", as another tool made the copy there");
+}
+
+// The icons are those known here (see GodArtFor's online); those a site would
+// have to be asked for go in wants, and the header is read again next push.
+int RepairGodIcons(const Console& console, FtpClient& ftp, const Options& o, const std::vector<InstalledGame>& installed, ArtWants& wants) {
+    int repaired=0;
+    for(size_t i=0;i<installed.size();++i) {
+        const InstalledGame& g=installed[i];
+        std::string key=std::string(console.text)+"|"+Lower(g.path), listed;
+        std::set<DWORD> media;  // The Media IDs of the game's discs here.
+        if(!g.god || !g.titleId) continue;
+        { std::lock_guard<std::mutex> hold(GodIconLock); if(GodIconsRead.count(key)) continue; }
+        {
+            // The game here (the same disc, if it's here) it's a copy of.
+            std::lock_guard<std::mutex> hold(GamesListLock);
+            bool disc=false;
+            for(size_t k=0;k<GamesList.size();++k) {
+                if(GamesList[k].titleId!=g.titleId) continue;
+                media.insert(GamesList[k].mediaId);
+                if(!disc && (listed.empty() || GamesList[k].disc==g.disc)) listed=GamesList[k].name;
+                disc=disc || GamesList[k].disc==g.disc;
+            }
+        }
+        if(listed.empty()) continue;  // Not a game here: not this server's to change.
+        // A byte more than a header has, so a larger file is read in part
+        // (and left alone) instead of failing the read every push.
+        std::vector<unsigned char> header, original;
+        if(!ftp.RetrieveHead(g.path.c_str(),header,0xB001)) continue;
+        GodArt art;
+        bool blank=GodHeaderIconBlank(header);
+        if(blank) art=GodArtFor(o,g.titleId,listed,false,false);
+        WantArt(wants,g.titleId,listed,art);
+        if(!blank || !art.icon.empty() || art.iconSure) { std::lock_guard<std::mutex> hold(GodIconLock); GodIconsRead.insert(key); }
+        if(!blank || art.icon.empty()) continue;
+        original=header;
+        if(!GodHeaderPutIcon(header,art.icon)) continue;
+        std::string game=WithoutIso(listed), error, saved;
+        DWORD titleId=0, mediaId=0; int disc=0;
+        bool lost=false, remade=GodIds(original.data(),DWORD(original.size()),titleId,mediaId,disc) && media.count(mediaId);
+        if(!StoreGodHeader(ftp,o,console.text,g.path,header,original,remade,error,lost,saved)) {
+            std::string advice=lost ? GodHeaderLost(game,original,remade,saved,g.path) : std::string();
+            XboxLog(console,"couldn't put %s's icon in its Games on Demand header %s: %s%s",game.c_str(),g.path.c_str(),error.c_str(),
+                    lost ? ("; nor could the header be put back as it was. "+advice+".").c_str() : " (it's as it was)");
+            if(lost) XboxEvent(console,EventWarning,advice);
+            std::lock_guard<std::mutex> hold(GodIconLock);
+            GodIconsRead.erase(key);
+            continue;
+        }
+        ++repaired;
+        XboxLog(console,"put %s's icon in its Games on Demand header %s, which had none, so the Xbox home shows it.",game.c_str(),g.path.c_str());
+        XboxEvent(console,EventGood,game+"'s icon is back on the Xbox home");
+    }
+    return repaired;
+}
+
 bool Push(Console& console, FtpClient& ftp, SyncResult& result, bool removeGone, const Options& o, const std::vector<InstalledGame>& installed,
-          const std::vector<InstalledGame>& godPackages) {
+          const std::vector<InstalledGame>& godPackages, ArtWants& wants) {
     std::vector<FtpEntry> entries;
     // A level at a time: Aurora's FTP makes no parent folders (/Hdd1/NetDisc360/Games on a console without NetDisc360).
     EnsureFolders(ftp,o.xboxFolder);
@@ -3070,7 +3482,8 @@ bool Push(Console& console, FtpClient& ftp, SyncResult& result, bool removeGone,
         godTiles.swap(PushGodTiles);
     }
     int godChanged=0;
-    if(ok && godOk) godOk=GodTiles(console,ftp,o,godTiles,storage.launchers,godPackages,godChanged);
+    if(ok && godOk) godOk=GodTiles(console,ftp,o,godTiles,storage.launchers,godPackages,godChanged,wants);
+    if(ok) RepairGodIcons(console,ftp,o,installed,wants);
     if(ok && godChanged) {
         std::string reply, content=GodContent(o);
         if(o.scan && ftp.Site(("INITIATESCAN "+content).c_str(),reply) && reply.find("Unable")==std::string::npos)
@@ -3287,7 +3700,9 @@ struct PushState {
     bool moveRestart;            // Tiles were moved, and Aurora is to restart once its scripts are written.
     bool movedRestarted;         // Aurora was restarted once its rows had followed (FinishMove).
     std::string followed;        // The NetISO.xex.txt address the log said it left alone (see FollowAddress).
-    PushState() : nextProbe(0), probedAt(0), retryAt(0), scanAt(0), downSince(0), upSince(0), installedAt(0), scanTries(0),
+    ArtWants artWants;           // What its push wanted from the icon sites, not asked for yet (see LookUpWantedArt).
+    int artFound;                // How many of those asked for were found since its last push.
+    PushState() : nextProbe(0), probedAt(0), retryAt(0), scanAt(0), downSince(0), upSince(0), installedAt(0), scanTries(0), artFound(0),
                   attempted(false), reachable(false), toldDown(false), toldWaiting(false), everPushed(false), finished(false),
                   toldInstalled(false), installedChanged(false), restarted(false), restartWanted(false), restartSince(0),
                   moveChecked(false), moveRestart(false), movedRestarted(false) {}
@@ -3295,8 +3710,9 @@ struct PushState {
 
 // Aurora's FTP server takes one upload at a time: two at once leave files
 // the console can't read (TinyXbox360BackupManager found this). So a
-// console's game folders wait while a game or its content is copied there,
-// and a copy waits for a push that has started (see WaitForPush).
+// console's game folders and saves wait while a game or its content is
+// copied there, and a copy waits for a push or a save upload that has
+// started (see WaitForPush). marked: none was copying, so this one writes.
 struct PushMark {
     DWORD address; bool marked;
     explicit PushMark(DWORD at);
@@ -3640,9 +4056,12 @@ void PushTo(Console& console, PushState& s, const std::string& state, bool settl
     if(ShowsWheel(console.text) && !o.pushOnce) return;
     bool idle=o.xboxes.empty() && Now()-console.seenAt.load()/1000.0>=IdleSeconds;
     if(!s.reachable && idle && Now()<s.probedAt+IdleProbeSeconds) return;
+    // Nor waiting while a save session has its FTP server: again a second
+    // later, so this mark never makes a copy wait for a push that only waits.
+    std::unique_lock<std::mutex> ftpHold(FtpLockFor(console.address),std::try_to_lock);
+    if(!ftpHold.owns_lock()) return;
     s.probedAt=Now();
     Busy busy(&console);
-    std::lock_guard<std::mutex> ftpHold(FtpLockFor(console.address));
     FtpClient ftp(console.address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
     if(!ftp.Open()) {
         // Only to look again: quietly, as Aurora may still be starting.
@@ -3719,7 +4138,8 @@ void PushTo(Console& console, PushState& s, const std::string& state, bool settl
         std::vector<InstalledGame> installed, godPackages;
         LookInstalled(console,s,ftp,o,installed,godPackages);
         s.installedAt=Now();
-        if(Push(console,ftp,result,(o.pushOnce || Now()-holdFrom>=o.removeWait) && !missing,o,installed,godPackages)) {
+        s.artFound=0;  // This push writes what was found so far.
+        if(Push(console,ftp,result,(o.pushOnce || Now()-holdFrom>=o.removeWait) && !missing,o,installed,godPackages,s.artWants)) {
             s.everPushed=true; s.pushed=state; s.installedChanged=false;
             console.recheck=false;  // The push looked at everything a recheck would.
             lookUpdates=true;
@@ -3755,7 +4175,8 @@ void PushTo(Console& console, PushState& s, const std::string& state, bool settl
         else if(--s.scanTries) s.scanAt=Now()+ScanRetrySeconds;
         else XboxLog(console,"Aurora shows the changes after its next scan of %s.",o.xboxFolder.c_str());
     }
-    if(o.pushOnce && s.attempted && !s.scanTries) s.finished=true;
+    // --push-once: done, unless the icon sites are to be asked first (see ConsoleLoop).
+    if(o.pushOnce && s.attempted && !s.scanTries && s.artWants.empty()) s.finished=true;
     ftp.Close();
     if(s.restartWanted) RestartWhenSafe(console,s,o,1);  // This session is done.
 }
@@ -3765,6 +4186,29 @@ std::mutex GamesLock;
 std::string GamesState;
 bool GamesSettled;
 
+// The icons and names of Games on Demand packages that its push wanted from
+// the sites (see GodArtFor's online), asked for once the push is done, so the
+// sites' waits never hold the console's FTP: the dashboard can start a game
+// meanwhile. A title at a time, so a push that comes due meanwhile (a new
+// game) waits for one title's answers at most. Once all were asked, if any
+// was found (here, or by another console's look-up since its push), the next
+// push comes at once and writes it.
+void LookUpWantedArt(Console& console, PushState& s) {
+    Options o=Current();
+    ArtWants::iterator first=s.artWants.begin();
+    DWORD titleId=first->first;
+    WantedArt wanted=first->second;
+    s.artWants.erase(first);
+    GodArt art=GodArtFor(o,titleId,wanted.listed,wanted.name,true);
+    if((wanted.icon && !art.icon.empty()) || (wanted.name && art.named)) ++s.artFound;
+    if(!s.artWants.empty()) return;
+    if(s.artFound) {
+        XboxLog(console,"its Xbox home gets the icon or name of %s, found just now; writing %s.",Count(s.artFound,"game","games").c_str(),s.artFound==1 ? "it" : "them");
+        s.artFound=0;
+        s.retryAt=Now();
+    } else if(o.pushOnce && s.attempted && !s.scanTries) s.finished=true;
+}
+
 // One console's push thread, so a console that is off (its FTP connection
 // waits up to 15 s) doesn't hold up the others.
 void ConsoleLoop(Console* console, PushState* s, double startedAt) {
@@ -3772,8 +4216,13 @@ void ConsoleLoop(Console* console, PushState* s, double startedAt) {
         std::string state;
         bool settled;
         { std::lock_guard<std::mutex> hold(GamesLock); state=GamesState; settled=GamesSettled; }
-        if(console->push && Current().push) PushTo(*console,*s,state,settled,startedAt);
-        if(!s->finished) Sleep(1000);
+        bool asked=false;
+        if(console->push && Current().push) {
+            PushTo(*console,*s,state,settled,startedAt);
+            // One wanted title a turn, PushTo's turn between them.
+            if(!s->artWants.empty() && !s->finished) { LookUpWantedArt(*console,*s); asked=true; }
+        }
+        if(!s->finished && !asked) Sleep(1000);
     }
 }
 
@@ -3799,25 +4248,23 @@ void RememberConsoles() {
     for(size_t i=0;i<consoles.size();++i) {
         long long at=consoles[i]->seenAt;
         if(at<0) continue;
-        {
-            std::lock_guard<std::mutex> hold(ConsoleLock);
-            if(consoles[i]->hiddenAt!=-2 && at<=consoles[i]->hiddenAt) continue;  // Forgotten on the dashboard.
-        }
         long long seen=(long long)time(NULL)-(long long)(Now()-at/1000.0);
-        std::string id, name;
-        { std::lock_guard<std::mutex> hold(ConsoleLock); id=consoles[i]->id; name=consoles[i]->name; }
-        bool known=false, renamed=false;
+        bool known=false, changed=false;
         {
+            std::lock_guard<std::mutex> consoleLock(ConsoleLock);
+            const Console& c=*consoles[i];
+            if(c.hiddenAt!=-2 && at<=c.hiddenAt) continue;  // Forgotten on the dashboard.
             std::lock_guard<std::mutex> hold(SettingsLock);
             for(size_t k=0;k<Known.size() && !known;++k) {
-                if(Known[k].address!=consoles[i]->text) continue;
+                if(Known[k].address!=c.text) continue;
                 Known[k].seen=seen; known=true;
-                if(!name.empty() && (Known[k].name!=name || Known[k].id!=id)) { Known[k].name=name; Known[k].id=id; renamed=true; }
+                if(!c.name.empty() && Known[k].name!=c.name) { Known[k].name=c.name; changed=true; }
+                if(Known[k].identity!=c.identity) { Known[k].identity=c.identity; changed=true; }
             }
-            if(!known) { KnownConsole c = {consoles[i]->text, seen, id, name}; Known.push_back(c); }
+            if(!known) Known.push_back({c.text,seen,c.name,c.identity});
         }
         std::map<DWORD,long long>::iterator last=saved.find(consoles[i]->address);
-        if(!known || renamed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
+        if(!known || changed || last==saved.end() || seen-last->second>600) { saved[consoles[i]->address]=seen; save=true; }
     }
     if(save) Save();
 }
@@ -4085,6 +4532,8 @@ bool Save() {
     f.Set("sync_key",o.syncKey.empty() ? std::string() : config::Protect(o.syncKey));
     f.Set("sync_id",o.syncId);
     f.Set("sync_name",o.syncName);
+    f.Set("stats_share",o.statsShare);
+    f.Set("stats_id",o.statsShare=="yes" ? o.statsId : std::string());
     f.Set("skip_installed",o.skipInstalled ? "1" : "0");
     f.Set("installed_folders",o.installedFolders);
     f.Set("aurora_scripts",o.auroraScripts ? "1" : "0");
@@ -4140,11 +4589,20 @@ bool Save() {
     for(long long i=n+1;i<=before;++i) f.Remove(("tile_choice"+Number(i)).c_str());
     before=Listed(f,"consoles");
     f.Set("consoles",Number((long long)known.size()));
-    // address|seen, then |id|name once its name was read (the name last: no bar is in it).
-    for(size_t i=0;i<known.size();++i)
-        f.Set(("console"+Number((long long)i+1)).c_str(),known[i].address+"|"+Number(known[i].seen)+
-              (known[i].name.empty() ? std::string() : "|"+known[i].id+"|"+known[i].name));
-    for(long long i=(long long)known.size()+1;i<=before;++i) f.Remove(("console"+Number(i)).c_str());
+    // Preserve address|seen[|id|name] for older builds. Bind the extra
+    // digests to the address too in case an older build reorders the list.
+    for(size_t i=0;i<known.size();++i) {
+        const KnownConsole& c=known[i];
+        std::string n=Number((long long)i+1), key="console_identity"+n;
+        f.Set(("console"+n).c_str(),c.address+"|"+Number(c.seen)+
+              (c.name.empty() && c.identity.udn.empty() ? std::string() : "|"+c.identity.udn+"|"+c.name));
+        if(c.identity.serial.empty() && c.identity.adapter.empty()) f.Remove(key.c_str());
+        else f.Set(key.c_str(),c.address+"|"+c.identity.serial+"|"+c.identity.adapter);
+    }
+    for(long long i=(long long)known.size()+1;i<=before;++i) {
+        f.Remove(("console"+Number(i)).c_str());
+        f.Remove(("console_identity"+Number(i)).c_str());
+    }
     SaveParty(f,party);
     SavePartyPresets(f,PartyPresetsNow());
     SaveGuestProfiles(f,GuestProfilesNow());
@@ -4180,6 +4638,13 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
 
 // The settings file's values over the command line's. The window kept extra
 // command-line options in "options"; they come first, so the other keys win.
+// An install id for the statistics: 32 lower-case hex digits (stats::NewInstall).
+bool GoodInstall(const std::string& id) {
+    if(id.size()!=32) return false;
+    for(size_t i=0;i<id.size();++i) if(!((id[i]>='0' && id[i]<='9') || (id[i]>='a' && id[i]<='f'))) return false;
+    return true;
+}
+
 bool LoadConfig(Options& o) {
     config::File f;
     if(!f.Load(o.configPath)) return false;
@@ -4232,8 +4697,10 @@ bool LoadConfig(Options& o) {
     o.saveFollow=Flag(f,"save_follow",o.saveFollow);
     if(f.Has("save_keep")) o.saveKeep=std::max(1,std::min(100,int(f.Number("save_keep",o.saveKeep))));
     if(f.Has("save_delay")) o.saveDelay=double(std::max(0,std::min(600,int(f.Number("save_delay",10)))));  // Only for the tests.
+    if(f.Has("save_retry")) o.saveRetry=double(std::max(1,std::min(600,int(f.Number("save_retry",60)))));  // Only for the tests.
     o.tuAuto=Flag(f,"tu_auto",o.tuAuto);
     if(f.Has("tu_auto_delay")) o.tuAutoDelay=double(std::max(0,std::min(86400,int(f.Number("tu_auto_delay",300)))));  // Only for the tests.
+    if(f.Has("tu_auto_retry")) o.tuAutoRetry=double(std::max(1,std::min(86400,int(f.Number("tu_auto_retry",3600)))));  // Only for the tests.
     o.skipInstalled=Flag(f,"skip_installed",o.skipInstalled);
     if(f.Has("installed_folders")) o.installedFolders=f.Get("installed_folders");
     o.auroraScripts=Flag(f,"aurora_scripts",o.auroraScripts);
@@ -4247,6 +4714,8 @@ bool LoadConfig(Options& o) {
     // user): settings restored from another computer don't sync as that one.
     o.syncUrl=f.Get("sync_url"); o.syncName=f.Get("sync_name"); o.syncKey.clear(); o.syncId.clear();
     if(!f.Get("sync_key").empty() && config::Unprotect(f.Get("sync_key"),password) && !o.syncUrl.empty()) { o.syncKey=password; o.syncId=f.Get("sync_id"); }
+    if(f.Get("stats_share")=="yes" || f.Get("stats_share")=="no") o.statsShare=f.Get("stats_share");
+    o.statsId=o.statsShare=="yes" && GoodInstall(f.Get("stats_id")) ? f.Get("stats_id") : std::string();
     if(f.Has("aurora_web_port")) o.auroraWebPort=std::max(1,std::min(65535,int(f.Number("aurora_web_port",o.auroraWebPort))));
     o.followAddress=Flag(f,"follow_address",o.followAddress);
     o.keepAwake=Flag(f,"keep_awake",o.keepAwake);
@@ -4320,9 +4789,19 @@ bool LoadConfig(Options& o) {
         std::string value=f.Get(("console"+Number(i)).c_str());
         size_t bar=value.find('|');
         if(bar==std::string::npos || !bar) continue;
-        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), std::string()};
+        KnownConsole c = {value.substr(0,bar), atoll(value.c_str()+bar+1), std::string(), consoleid::Identity()};
         size_t idAt=value.find('|',bar+1), nameAt=idAt==std::string::npos ? idAt : value.find('|',idAt+1);
-        if(nameAt!=std::string::npos) { c.id=value.substr(idAt+1,nameAt-idAt-1); c.name=value.substr(nameAt+1); }
+        if(nameAt!=std::string::npos) {
+            c.identity.Media(Lower(value.substr(idAt+1,nameAt-idAt-1)),"");
+            c.name=value.substr(nameAt+1);
+        }
+        std::string extra=f.Get(("console_identity"+Number(i)).c_str());
+        size_t split=extra.find('|',bar+1);
+        if(split!=std::string::npos && extra.substr(0,bar+1)==c.address+"|") {
+            std::string serial=extra.substr(bar+1,split-bar-1), adapter=extra.substr(split+1);
+            if(consoleid::Digest(serial,64)) c.identity.serial=serial;
+            if(consoleid::Digest(adapter,16)) c.identity.adapter=adapter;
+        }
         known.push_back(c);
     }
     // The LAN party: its consoles are addresses (a file made by hand could have anything).
@@ -4431,8 +4910,6 @@ std::string GameOf(DWORD titleId) {
     return std::string();
 }
 
-// One game's saves from a console into the Saves folder; false if the console
-// couldn't be read. Logs what happened.
 // The gamertags of the profiles signed in on a console, by XUID, from
 // Aurora's web server: the console won't hand their packages out over FTP
 // while they're signed in. Empty if Aurora doesn't answer.
@@ -4461,12 +4938,51 @@ std::string FromLines(const Console& console, const Options& o) {
     return std::string("console=")+console.text+"\r\ncomputer="+(o.syncName.empty() ? ComputerName() : o.syncName)+"\r\n";
 }
 
+// Whether list (XUIDs with commas between) names xuid.
+bool Names(const std::string& list, const std::string& xuid) {
+    for(size_t at=0;at<=list.size();) {
+        size_t comma=list.find(',',at); if(comma==std::string::npos) comma=list.size();
+        if(!_stricmp(list.substr(at,comma-at).c_str(),xuid.c_str())) return true;
+        at=comma+1;
+    }
+    return false;
+}
+
+// The backups a choice still waiting on the dashboard needs, which are never
+// deleted (see Conflicts2), and what a console's saves of a game looked like
+// when last backed up or put there (see SaveListed).
+std::set<std::string> ConflictBackups();
+void SawListing(DWORD address, DWORD titleId, const std::string& listing, const std::string& newest);
+// The profiles whose saves of a game on console the dashboard asks about
+// (see Conflicts2), added to list (XUIDs, commas between); false if none.
+bool AddAsked(const Console& console, DWORD titleId, std::string& list);
+// Those questions offer backup name as the console's saves from now on.
+void AskWith(const Console& console, DWORD titleId, const std::string& name, const Options& o);
+
+// One game's saves from a console into the Saves folder; false if the console
+// couldn't be read. Logs what happened.
+//
+// While the dashboard asks which of a profile's saves of this game to keep,
+// the backup is held for that profile (held=<XUIDs>; held=1 in older ones:
+// every profile in it): kept, but never taken for that profile's newest, so
+// a game played on meanwhile undoes neither answer, and the question offers
+// these, the console's latest, from then on. hold: more profiles to hold so.
+// spare: backups to keep however many there are (as a choice waiting does).
 bool SaveGame(const Console& console, FtpClient& ftp, DWORD titleId, const std::string& game, const Options& o, saves::Result& r, std::string& error,
-              const std::string& extra=std::string()) {
-    if(!saves::Take(ftp,SavesFolder(o),titleId,config::ToUtf8(game),o.saveKeep,r,error,SignedInTags(console,o),FromLines(console,o)+extra)) {
+              const std::string& extra=std::string(), const std::string& hold=std::string(),
+              const std::set<std::string>& spare=std::set<std::string>()) {
+    std::string held=hold;
+    const bool asked=AddAsked(console,titleId,held);
+    std::set<std::string> keep=ConflictBackups();
+    keep.insert(spare.begin(),spare.end());
+    const std::string lines=FromLines(console,o)+extra+(held.empty() ? std::string() : "held="+held+"\r\n");
+    if(!saves::Take(ftp,SavesFolder(o),titleId,config::ToUtf8(game),o.saveKeep,r,error,SignedInTags(console,o),lines,keep)) {
         XboxLog(console,"couldn't back up the saves of %s: %s",game.c_str(),config::FromUtf8(error).c_str());
         return false;
     }
+    // These saves are in a backup now (r.name), as the listings show them.
+    SawListing(console.address,titleId,r.listing,r.name);
+    if(asked && r.files) AskWith(console,titleId,r.name,o);
     if(!r.files) XboxLog(console,"%s has no saves on it to back up.",game.c_str());
     else if(r.same) XboxLog(console,"the saves of %s are as in their newest backup (%s).",game.c_str(),r.name.c_str());
     else {
@@ -4478,28 +4994,39 @@ bool SaveGame(const Console& console, FtpClient& ftp, DWORD titleId, const std::
     return true;
 }
 
-// Saves to back up: a console that got back to Aurora after a game, from when.
-struct SaveJob { DWORD address; std::string game; double at; };
+// Saves to back up: a console that got back to Aurora after a game, from
+// when, and whether this is the try again after one that failed.
+struct SaveJob { DWORD address; std::string game; double at; bool retried; };
 std::mutex SaveJobLock;
 std::deque<SaveJob> SaveJobs;
 
 void QueueSaves(DWORD address, const std::string& game) {
     Options o=Current();
     if(!o.saveBackup || o.configPath.empty() || game.empty()) return;
-    SaveJob job={address,game,Now()+o.saveDelay};
+    SaveJob job={address,game,Now()+o.saveDelay,false};
     std::lock_guard<std::mutex> hold(SaveJobLock);
     for(size_t i=0;i<SaveJobs.size();++i) if(SaveJobs[i].address==address) { SaveJobs[i]=job; return; }
     SaveJobs.push_back(job);
 }
 
+// Whether a backup after a game waits for this console (see FollowStep).
+bool SavesQueued(DWORD address) {
+    std::lock_guard<std::mutex> hold(SaveJobLock);
+    for(size_t i=0;i<SaveJobs.size();++i) if(SaveJobs[i].address==address) return true;
+    return false;
+}
+
+bool LeftAurora(Console& c);
+
 // Backs up the saves of the game each console played, a little after it is
 // back in Aurora (Aurora's FTP server is up then, and the game has written
-// its saves). One try more a minute later if the console couldn't be read.
+// its saves). One try more a minute (saveRetry) later if the console
+// couldn't be read.
 void SaveLoop() {
     for(;;) {
         Sleep(1000);
         SaveJob job;
-        job.address=0;
+        job.address=0; job.retried=false;
         {
             std::lock_guard<std::mutex> hold(SaveJobLock);
             std::deque<SaveJob>::iterator due=SaveJobs.begin();
@@ -4515,16 +5042,41 @@ void SaveLoop() {
         std::vector<IsoFile> games=LatestGames();
         for(size_t i=0;i<games.size() && !titleId;++i) if(games[i].name==job.game) titleId=games[i].titleId;
         if(!titleId) continue;
-        bool ok;
-        {
-            std::lock_guard<std::mutex> ftpHold(FtpLockFor(job.address));
-            FtpClient ftp(job.address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
-            saves::Result r; std::string error;
-            ok=SaveGame(*console,ftp,titleId,WithoutIso(job.game),o,r,error);
-            ftp.Close();
+        // The party wheel's FTP server shows only offline profiles: its
+        // backup would miss the others. (A copy to the console goes on
+        // meanwhile: a backup only downloads.)
+        bool ok=false, wait=ShowsWheel(console->text);
+        if(!wait) {
+            // Nor waiting while another session has its FTP server (a push,
+            // a restore): every other console's backup would wait as well.
+            std::unique_lock<std::mutex> ftpHold(FtpLockFor(job.address),std::try_to_lock);
+            // Leaving Aurora meanwhile (a game or the wheel started), or off: once it's back.
+            wait=!ftpHold.owns_lock() || console->launchedAt!=0 || ShowsWheel(console->text) || LeftAurora(*console);
+            if(!wait) {
+                Busy busy(console);
+                FtpClient ftp(job.address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
+                saves::Result r; std::string error;
+                ok=SaveGame(*console,ftp,titleId,WithoutIso(job.game),o,r,error);
+                ftp.Close();
+            }
         }
-        if(!ok && job.at>0) {
-            job.at=-(Now()+60);  // Negative: tried once already.
+        if(wait) {
+            // Again a little later (no try counted), unless the console played
+            // another game since. The saves following their profile go on
+            // meanwhile, so backups that wait (a console that's off) never
+            // hold that up.
+            job.at=Now()+5;
+            {
+                std::lock_guard<std::mutex> hold(SaveJobLock);
+                if(!std::any_of(SaveJobs.begin(),SaveJobs.end(),[&](const SaveJob& j) { return j.address==job.address; })) SaveJobs.push_back(job);
+            }
+            FollowStep();
+            continue;
+        }
+        if(!ok && !job.retried) {
+            job.retried=true;
+            job.at=Now()+o.saveRetry;
+            XboxLog(*console,"tries backing up the saves of %s again in %s.",WithoutIso(job.game).c_str(),Count(int(o.saveRetry+0.5),"second","seconds").c_str());
             std::lock_guard<std::mutex> hold(SaveJobLock);
             SaveJobs.push_back(job);
         }
@@ -4545,13 +5097,10 @@ void SaveList(web::Reply& out) {
     for(size_t i=0;i<list.size();++i) {
         const saves::Backup& b=list[i];
         char id[9]; snprintf(id,sizeof(id),"%08X",(unsigned)b.titleId);
-        std::string game=names.count(b.titleId) ? config::ToUtf8(names[b.titleId]) : std::string(), data;
+        std::string game=names.count(b.titleId) ? config::ToUtf8(names[b.titleId]) : std::string(), named;
         std::vector<std::string> profiles;
-        if(config::ReadFile(SavePath(o,b.name),data,300<<20)) {
-            std::string named;
-            saves::Describe(data,named,profiles);
-            if(game.empty()) game=named;
-        }
+        // Without reading the saves themselves: a backup can be 100 MB (SSX).
+        if(saves::Describe(folder,b.name,named,profiles) && game.empty()) game=named;
         j.Open('{').Set("name",b.name).Set("titleId",std::string(id)).Set("game",game).Set("time",b.time).Set("size",b.size).Key("profiles").Open('[');
         for(size_t p=0;p<profiles.size();++p) j.String(profiles[p]);
         j.Close(']').Close('}');
@@ -4570,8 +5119,14 @@ Console* SaveConsole(const web::Value& v, std::string& error) {
     bool playing;
     { std::lock_guard<std::mutex> hold(ConsoleLock); playing=console->connections>0 && !console->mounted.empty() && !console->inAurora; }
     if(playing) { error=std::string(console->text)+" is playing a game. Go back to Aurora first."; return NULL; }
+    // The wheel app's FTP server shows only the guests' profiles.
+    if(ShowsWheel(console->text)) { error=std::string(console->text)+" shows the party wheel. Go back to Aurora first."; return NULL; }
     return console;
 }
+
+// Why the dashboard can't change saves on a console now: a copy writes there
+// (see PushMark), and two uploads at once leave files it can't read.
+const char CopyingNow[] = "Something is being copied to it. Try once that's done.";
 
 // Backs up the saves of every game of this server that has saves on a console, now.
 bool SaveAll(const web::Value& v, web::Reply& out, std::string& error) {
@@ -4579,6 +5134,7 @@ bool SaveAll(const web::Value& v, web::Reply& out, std::string& error) {
     if(o.configPath.empty()) { error="The settings aren't kept in a file (start NetDisc360 with --config), so there's nowhere to keep saves."; return false; }
     Console* console=SaveConsole(v,error);
     if(!console) return false;
+    Busy busy(console);
     std::lock_guard<std::mutex> ftpHold(FtpLockFor(console->address));
     FtpClient ftp(console->address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
     if(!ftp.Open()) { error=std::string("Can't reach Aurora's FTP server on ")+console->text+": "+ftp.Error(); return false; }
@@ -4600,31 +5156,50 @@ bool SaveAll(const web::Value& v, web::Reply& out, std::string& error) {
     return true;
 }
 
-// Puts a save backup back on a console; the saves there now are backed up first.
+// Puts a save backup back on a console; the saves there now are backed up
+// first. Each profile in it gets just its saves: that profile's other save
+// files of the game there go (a newer slot file would stay beside them),
+// only once the saves there are safe in that first backup.
 bool RestoreSaves(const web::Value& v, std::string& error) {
     Options o=Current();
-    std::string name, data;
+    std::string name;
+    std::map<std::string,std::string> data;
     Text(v,"name",name);
-    if(SavesFolder(o).empty() || !saves::Named(name) || !config::ReadFile(SavePath(o,name),data,300<<20)) { error="That save backup isn't there any more."; return false; }
+    if(SavesFolder(o).empty() || !saves::Named(name) || !saves::Read(SavesFolder(o),name,data,error)) { error="That save backup isn't there any more."; return false; }
     Console* console=SaveConsole(v,error);
     if(!console) return false;
     DWORD titleId=DWORD(strtoul(name.substr(0,8).c_str(),NULL,16));
     std::string game=GameOf(titleId);
     if(game.empty()) game=name.substr(0,8);
+    Busy busy(console);
     std::lock_guard<std::mutex> ftpHold(FtpLockFor(console->address));
+    // Written alone: a copy started meanwhile waits for this. Marked once its
+    // FTP server is this one's, so no copy waits while this only waits.
+    PushMark mark(console->address);
+    if(!mark.marked) { error=CopyingNow; return false; }
     FtpClient ftp(console->address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
     if(!ftp.Open()) { error=std::string("Can't reach Aurora's FTP server on ")+console->text+": "+ftp.Error(); return false; }
+    // The backup put back and the one of the saves there now stay, however
+    // few backups are kept: the files that go are only in the second.
+    std::set<std::string> spare;
+    spare.insert(name);
     saves::Result before;
-    if(!SaveGame(*console,ftp,titleId,game,o,before,error)) { error="The saves there now couldn't be backed up first, so nothing was changed: "+error; return false; }
+    if(!SaveGame(*console,ftp,titleId,game,o,before,error,std::string(),std::string(),spare)) { error="The saves there now couldn't be backed up first, so nothing was changed: "+error; return false; }
+    spare.insert(before.name);
     int files=0;
-    if(!saves::Put(ftp,data,files,error)) {
+    std::vector<std::string> put;
+    if(!saves::PutFiles(ftp,data,std::string(),files,error,true,&put)) {
         XboxLog(*console,"restoring the saves of %s from %s stopped: %s",game.c_str(),name.c_str(),error.c_str());
         return false;
     }
     // What was put back is these saves from now on, also for the profile's
-    // other consoles (FollowConsole takes the newest restored_from as theirs).
+    // other consoles (FollowConsole takes the newest restored_from as
+    // theirs), but only for the profiles it put back (restored_for): the
+    // others' saves here may be older than their newest.
+    std::string restored;
+    for(size_t i=0;i<put.size();++i) restored+=(i ? "," : "")+put[i];
     saves::Result after; std::string ignored;
-    SaveGame(*console,ftp,titleId,game,o,after,ignored,"restored_from="+name+"\r\n");
+    SaveGame(*console,ftp,titleId,game,o,after,ignored,"restored_from="+name+"\r\nrestored_for="+restored+"\r\n",std::string(),spare);
     ftp.Close();
     XboxLog(*console,"restored the saves of %s from %s (%d file(s)).",game.c_str(),name.c_str(),files);
     XboxEvent(*console,EventInfo,"Saves of "+game+" restored",std::string("Saves of ")+game+" restored on "+console->text);
@@ -4635,9 +5210,9 @@ bool RestoreSaves(const web::Value& v, std::string& error) {
 //
 // The save backups (made here, or synced from other computers) say what each
 // profile's newest saves of a game are: those of the newest backup whose
-// saves of that profile weren't in an older one (or that a restore put back,
-// restored_from). When a console is in Aurora, each profile on it is
-// compared with that:
+// saves of that profile weren't in an older one (or that a restore put back
+// for that profile: restored_from, restored_for). When a console is in
+// Aurora, each profile on it is compared with that:
 //   - the same: nothing to do;
 //   - none there, or saves that are in a backup already (older ones): the
 //     newest go on the console, as nothing is lost;
@@ -4645,10 +5220,15 @@ bool RestoreSaves(const web::Value& v, std::string& error) {
 //     from another console or computer, both played since, so the dashboard
 //     asks which to keep (a conflict); until then nothing is put on it.
 // Profiles not on the console are left alone.
+//
+// Before that, the games of this server whose saves changed on the console
+// since they were last backed up or put there, as the FTP listings show
+// (no download), are backed up as after a game here: a game started in
+// Aurora (Games on Demand, or installed) ends unseen by this server.
 
 struct SaveConflict {
     std::string address, title, xuid, gamertag, game;
-    std::string held;     // The backup of the console's saves.
+    std::string held;     // The backup of the console's saves (its latest: see SaveGame).
     std::string newest;   // The newest from elsewhere.
     std::string from;     // Where that came from ("console@computer").
     std::string digest;   // SHA-256 of the console's saves of that profile.
@@ -4656,13 +5236,131 @@ struct SaveConflict {
 std::mutex FollowLock;
 std::vector<SaveConflict> Conflicts2;              // Under FollowLock; kept in save-conflicts.ini.
 std::map<DWORD,std::map<std::string,std::string> > FollowDone;  // Console -> title -> what was checked (under FollowLock).
+// Those of FollowDone that tell all about the console's saves of a game of
+// this server (see Followed): kept in save-followed.ini, so a start doesn't
+// download them again to compare (under FollowLock).
+std::map<DWORD,std::map<std::string,std::string> > FollowKept;
 std::set<DWORD> FollowAsked;                        // Consoles to check (under FollowLock).
+// What a console's saves of a game looked like in the FTP listings (see
+// saves::Listings) when they were last backed up or put there, and the
+// newest backup of that game then; known false: no backup from that console
+// says (looked at once since the start).
+struct SavesLook { bool known; std::string listing, newest; };
+std::map<DWORD,std::map<DWORD,SavesLook> > SaveListed;  // Console -> title (under FollowLock).
+// A game whose saves on a console couldn't be backed up or read while the
+// console answered (over 256 MB, a file it won't hand out, no room here):
+// their listing then, and when. Not tried again until they change or
+// SaveFailWaitSeconds went by, so such a game neither downloads its saves
+// every minute nor keeps the other games' saves from following.
+struct SavesFailed { std::string listing; double at; };
+std::map<DWORD,std::map<DWORD,SavesFailed> > SaveFailed;  // Console -> title (under FollowLock).
+const double SaveFailWaitSeconds = 3600;
+
+std::set<std::string> ConflictBackups() {
+    std::set<std::string> names;
+    std::lock_guard<std::mutex> hold(FollowLock);
+    for(size_t i=0;i<Conflicts2.size();++i) { names.insert(Conflicts2[i].held); names.insert(Conflicts2[i].newest); }
+    return names;
+}
+
+// Why backup name can't be deleted now (a choice waiting on the dashboard
+// needs it), or "".
+std::string ConflictNeeds(const std::string& name) {
+    std::lock_guard<std::mutex> hold(FollowLock);
+    for(size_t i=0;i<Conflicts2.size();++i) {
+        const SaveConflict& c=Conflicts2[i];
+        if(c.held!=name && c.newest!=name) continue;
+        std::string who=c.gamertag.empty() ? c.xuid : c.gamertag;
+        return "Choose which of "+who+"'s saves of "+c.game+" to keep first (under Game saves): this backup holds one of them.";
+    }
+    return std::string();
+}
+
+void SawListing(DWORD address, DWORD titleId, const std::string& listing, const std::string& newest) {
+    std::lock_guard<std::mutex> hold(FollowLock);
+    SavesLook& l=SaveListed[address][titleId];
+    l.known=true; l.listing=listing; l.newest=newest;
+    SaveFailed[address].erase(titleId);
+}
+
+// Whether a game's saves on a console failed as they're listed now, a
+// while ago at most (see SaveFailed).
+bool FailedBefore(DWORD address, DWORD titleId, const std::string& listing) {
+    std::lock_guard<std::mutex> hold(FollowLock);
+    std::map<DWORD,SavesFailed>& titles=SaveFailed[address];
+    std::map<DWORD,SavesFailed>::const_iterator f=titles.find(titleId);
+    return f!=titles.end() && f->second.listing==listing && Now()-f->second.at<SaveFailWaitSeconds;
+}
+
+// After a game's saves on a console failed: whether the console still
+// answers, so it was that game's (kept in SaveFailed, and the other games go
+// on); false if it doesn't (all of it is tried again a minute later).
+bool OnlyThatGame(const Console& console, FtpClient& ftp, DWORD titleId, const std::string& listing) {
+    std::vector<std::string> on;
+    std::string error;
+    if(!saves::ProfilesOn(ftp,on,error)) return false;
+    std::lock_guard<std::mutex> hold(FollowLock);
+    SavesFailed& f=SaveFailed[console.address][titleId];
+    f.listing=listing; f.at=Now();
+    return true;
+}
+
+std::string HereName(const Options& o) { return o.syncName.empty() ? ComputerName() : o.syncName; }
+
+// The newest backup of a game from any console, or "".
+std::string NewestBackup(const std::string& folder, DWORD titleId) {
+    std::vector<saves::Backup> list=saves::List(folder);
+    for(size_t i=0;i<list.size();++i) if(list[i].titleId==titleId) return list[i].name;
+    return std::string();
+}
+
+// How a console's saves of a game looked when last backed up or put there
+// (see SaveListed): as seen since the start, else as the newest backup from
+// that console says. False if neither knows.
+bool ListedBefore(const Console& console, const Options& o, DWORD titleId, SavesLook& out) {
+    {
+        std::lock_guard<std::mutex> hold(FollowLock);
+        std::map<DWORD,SavesLook>& titles=SaveListed[console.address];
+        std::map<DWORD,SavesLook>::const_iterator l=titles.find(titleId);
+        if(l!=titles.end()) { out=l->second; return out.known; }
+    }
+    out.known=false; out.listing.clear(); out.newest.clear();
+    std::string folder=SavesFolder(o), computer=HereName(o);
+    std::vector<saves::Backup> list=saves::List(folder);
+    for(size_t i=0;i<list.size() && !out.known;++i) {
+        std::string ini;
+        if(list[i].titleId!=titleId || !saves::IniOf(folder,list[i].name,ini) ||
+           saves::IniValue(ini,"console")!=console.text || saves::IniValue(ini,"computer")!=computer) continue;
+        out.known=true; out.listing=saves::IniValue(ini,"listing"); out.newest=list[i].name;
+    }
+    std::lock_guard<std::mutex> hold(FollowLock);
+    SaveListed[console.address][titleId]=out;
+    return out.known;
+}
+
+// How a console's saves of a game look now, just put there from backups:
+// kept as their listing (see SaveListed). "" if they couldn't be listed.
+std::string ListedNow(const Console& console, FtpClient& ftp, const Options& o, DWORD titleId) {
+    std::set<DWORD> one;
+    one.insert(titleId);
+    std::map<DWORD,std::string> now;
+    std::string error;
+    if(!saves::Listings(ftp,one,now,error)) return std::string();
+    SawListing(console.address,titleId,now[titleId],NewestBackup(SavesFolder(o),titleId));
+    return now[titleId];
+}
 
 std::string ConflictsPath(const Options& o) { return o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"save-conflicts.ini"; }
+
+// Held while save-conflicts.ini or save-followed.ini is made and written, so
+// two threads writing one at once (through the same .new file) leave the
+// latest in it.
+std::mutex SaveFilesLock;
 
 void SaveConflicts(const Options& o) {
     std::string text, path=ConflictsPath(o);
     if(path.empty()) return;
+    std::lock_guard<std::mutex> writing(SaveFilesLock);
     {
         std::lock_guard<std::mutex> hold(FollowLock);
         for(size_t i=0;i<Conflicts2.size();++i) {
@@ -4671,6 +5369,34 @@ void SaveConflicts(const Options& o) {
         }
     }
     config::WriteFile(path,text,false);
+}
+
+bool AddAsked(const Console& console, DWORD titleId, std::string& list) {
+    char title[9]; snprintf(title,sizeof(title),"%08X",(unsigned)titleId);
+    bool any=false;
+    std::lock_guard<std::mutex> hold(FollowLock);
+    for(size_t i=0;i<Conflicts2.size();++i) {
+        const SaveConflict& c=Conflicts2[i];
+        if(c.address!=console.text || c.title!=title) continue;
+        any=true;
+        if(!Names(list,c.xuid)) list+=(list.empty() ? "" : ",")+c.xuid;
+    }
+    return any;
+}
+
+void AskWith(const Console& console, DWORD titleId, const std::string& name, const Options& o) {
+    char title[9]; snprintf(title,sizeof(title),"%08X",(unsigned)titleId);
+    bool changed=false;
+    {
+        std::lock_guard<std::mutex> hold(FollowLock);
+        for(size_t i=0;i<Conflicts2.size();++i) {
+            SaveConflict& c=Conflicts2[i];
+            if(c.address!=console.text || c.title!=title || c.held==name) continue;
+            c.held=name;
+            changed=true;
+        }
+    }
+    if(changed) SaveConflicts(o);
 }
 
 void LoadConflicts(const Options& o) {
@@ -4695,6 +5421,90 @@ void LoadConflicts(const Options& o) {
     Conflicts2.swap(all);
 }
 
+std::string FollowedPath(const Options& o) { return o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"save-followed.ini"; }
+// save-followed.ini's first line: one checked by other rules (an older
+// server's) is checked anew.
+const char FollowedRules[] = "rules=2";
+
+// FollowKept into save-followed.ini: "<console>|<title>|<what was checked>" a line.
+void SaveFollowed(const Options& o) {
+    std::string text=std::string(FollowedRules)+"\n", path=FollowedPath(o);
+    if(path.empty()) return;
+    std::lock_guard<std::mutex> writing(SaveFilesLock);
+    {
+        std::lock_guard<std::mutex> hold(FollowLock);
+        for(std::map<DWORD,std::map<std::string,std::string> >::const_iterator c=FollowKept.begin();c!=FollowKept.end();++c) {
+            char address[16]; AddressText(c->first,address,sizeof(address));
+            for(std::map<std::string,std::string>::const_iterator t=c->second.begin();t!=c->second.end();++t)
+                text+=std::string(address)+"|"+t->first+"|"+t->second+"\n";
+        }
+    }
+    config::WriteFile(path,text,false);
+}
+
+void LoadFollowed(const Options& o) {
+    std::string text, path=FollowedPath(o);
+    if(path.empty() || !config::ReadFile(path,text,1<<20)) return;
+    std::map<DWORD,std::map<std::string,std::string> > kept;
+    for(size_t at=0;at<text.size();) {
+        size_t end=text.find('\n',at); if(end==std::string::npos) end=text.size();
+        std::string line=text.substr(at,end-at);
+        if(!line.empty() && line[line.size()-1]=='\r') line.erase(line.size()-1);
+        if(!at && line!=FollowedRules) return;
+        at=end+1;
+        size_t bar=line.find('|'), next=bar==std::string::npos ? bar : line.find('|',bar+1);
+        if(next==std::string::npos) continue;
+        DWORD address=inet_addr(line.substr(0,bar).c_str());
+        if(address==INADDR_NONE || !address) continue;
+        kept[address][line.substr(bar+1,next-bar-1)]=line.substr(next+1);
+    }
+    std::lock_guard<std::mutex> hold(FollowLock);
+    FollowKept=kept;
+    for(std::map<DWORD,std::map<std::string,std::string> >::const_iterator c=kept.begin();c!=kept.end();++c)
+        FollowDone[c->first].insert(c->second.begin(),c->second.end());
+}
+
+// A game looked at on a console (see FollowConsole): not again until what
+// was checked changes. whole: checked tells all about its saves there (the
+// backups, the profiles and the listing of a game of this server's), and
+// all of them as listed so are in backups, so it's kept for the next start
+// too (see KeptAsListed).
+void Followed(DWORD address, const std::string& title, const std::string& checked, bool whole, const Options& o) {
+    bool changed;
+    {
+        std::lock_guard<std::mutex> hold(FollowLock);
+        FollowDone[address][title]=checked;
+        if(whole && !checked.empty()) {
+            std::string& kept=FollowKept[address][title];
+            changed=kept!=checked;
+            kept=checked;
+        } else {
+            std::map<DWORD,std::map<std::string,std::string> >::iterator c=FollowKept.find(address);
+            changed=c!=FollowKept.end() && c->second.erase(title)>0;
+        }
+    }
+    if(changed) SaveFollowed(o);
+}
+
+// Whether the follow found all of a console's saves of a game in backups as
+// they're listed now (see Followed), such as saves it put there: kept over a
+// start, unlike SaveListed.
+bool KeptAsListed(DWORD address, DWORD titleId, const std::string& listing) {
+    char title[9]; snprintf(title,sizeof(title),"%08X",(unsigned)titleId);
+    const std::string end="|"+listing;
+    std::lock_guard<std::mutex> hold(FollowLock);
+    std::map<DWORD,std::map<std::string,std::string> >::const_iterator c=FollowKept.find(address);
+    if(c==FollowKept.end()) return false;
+    std::map<std::string,std::string>::const_iterator t=c->second.find(title);
+    return t!=c->second.end() && t->second.size()>=end.size() && !t->second.compare(t->second.size()-end.size(),end.size(),end);
+}
+
+// Every console's saves are looked at anew, also after a restart.
+void ForgetFollowed(const Options& o) {
+    { std::lock_guard<std::mutex> hold(FollowLock); FollowDone.clear(); FollowKept.clear(); }
+    SaveFollowed(o);
+}
+
 void FollowSoon(DWORD address) { std::lock_guard<std::mutex> hold(FollowLock); FollowAsked.insert(address); }
 void FollowAllSoon() {
     std::vector<Console*> consoles=AllConsoles();
@@ -4702,105 +5512,342 @@ void FollowAllSoon() {
     for(size_t i=0;i<consoles.size();++i) FollowAsked.insert(consoles[i]->address);
 }
 
+// Whether a console is in a game or off, so its FTP server isn't there.
+bool LeftAurora(Console& c) {
+    std::lock_guard<std::mutex> hold(ConsoleLock);
+    return (c.connections>0 && !c.mounted.empty() && !c.inAurora) || c.offline;
+}
 // Whether a console can be read now: it answers and is in Aurora, not in a game.
 bool InAuroraNow(Console& c) {
-    std::lock_guard<std::mutex> hold(ConsoleLock);
-    bool playing=c.connections>0 && !c.mounted.empty() && !c.inAurora;
-    return !playing && !c.offline && (c.answers || c.inAurora);
+    return !LeftAurora(c) && (c.answers || c.inAurora);
 }
 
-std::string GamertagIn(const std::map<std::string,std::string>& files, const std::string& xuid) {
-    std::map<std::string,std::string>::const_iterator ini=files.find("save.ini");
-    return ini==files.end() ? std::string() : saves::IniValue(ini->second,"profile_"+xuid);
-}
-std::string FromOf(const std::map<std::string,std::string>& files) {
-    std::map<std::string,std::string>::const_iterator ini=files.find("save.ini");
-    if(ini==files.end()) return std::string();
-    std::string console=saves::IniValue(ini->second,"console"), computer=saves::IniValue(ini->second,"computer");
+// Where a backup's saves came from, by its save.ini ("console@computer"),
+// and as the log says it ("" is a backup made before backups said).
+std::string FromIn(const std::string& ini) {
+    std::string console=saves::IniValue(ini,"console"), computer=saves::IniValue(ini,"computer");
     return console.empty() ? std::string() : console+"@"+computer;
 }
+std::string PlaceOf(const std::string& from) { return from.empty() ? std::string("an older backup") : from; }
 
-// Checks every profile on console against the backups (see above); false
-// if the console couldn't be read (asked again later).
-bool FollowConsole(Console& console) {
+// What the follow needs of a save backup, read once (a backup never changes
+// once written, and SSX's are over 100 MB): its save.ini, and the digest of
+// each profile's saves in it (SHA-256 of saves::ProfileSaves), by XUID.
+struct BackupFacts { std::string ini; std::map<std::string,std::string> digests; };
+std::mutex FactsLock;
+std::map<std::string,BackupFacts> FactsCache;  // By folder and name (under FactsLock).
+
+bool FactsOf(const std::string& folder, const std::string& name, BackupFacts& out) {
+    const std::string key=folder+"|"+name;
+    {
+        std::lock_guard<std::mutex> hold(FactsLock);
+        std::map<std::string,BackupFacts>::const_iterator f=FactsCache.find(key);
+        if(f!=FactsCache.end()) { out=f->second; return true; }
+    }
+    std::map<std::string,std::string> files;
+    std::string error;
+    if(!saves::Read(folder,name,files,error)) return false;
+    BackupFacts facts;
+    facts.ini=files["save.ini"];
+    std::set<std::string> profiles;
+    for(std::map<std::string,std::string>::const_iterator f=files.begin();f!=files.end();++f) {
+        size_t slash=f->first.find('/');
+        if(slash==std::string::npos) continue;
+        std::string xuid=f->first.substr(0,slash);
+        for(size_t c=0;c<xuid.size();++c) xuid[c]=char(toupper((unsigned char)xuid[c]));
+        profiles.insert(xuid);
+    }
+    for(std::set<std::string>::const_iterator p=profiles.begin();p!=profiles.end();++p) {
+        std::string mine=saves::ProfileSaves(files,*p);
+        if(!mine.empty()) facts.digests[*p]=web::Sha256Hex(mine);
+    }
+    std::lock_guard<std::mutex> hold(FactsLock);
+    FactsCache[key]=facts;
+    out=facts;
+    return true;
+}
+bool FactsKnown(const std::string& folder, const std::string& name) {
+    std::lock_guard<std::mutex> hold(FactsLock);
+    return FactsCache.count(folder+"|"+name)>0;
+}
+
+// A game's backups (names, oldest first) as what was checked of a console
+// says them (see FollowDone): the newest, and a digest of all their names,
+// so one that comes in with an older name (synced from another computer)
+// or one that goes gets the game looked at again too.
+std::string BackupsKey(const std::vector<std::string>& names) {
+    std::string all;
+    for(size_t i=0;i<names.size();++i) all+=names[i]+"\n";
+    return (names.empty() ? std::string() : names.back())+"+"+web::Sha256Hex(all).substr(0,16);
+}
+
+// The backup of a game (names: its backups, oldest first) that Take made of
+// console from this computer when its saves were listed as listed: its saves
+// there are just those still, so comparing them needs no download. Not a
+// copy a choice made (restored_from=), which holds one profile's. "" if none.
+std::string BackupListed(const Console& console, const Options& o, const std::string& folder,
+                         const std::vector<std::string>& names, const std::string& listed) {
+    const std::string computer=HereName(o);
+    for(size_t i=names.size();i-->0;) {
+        BackupFacts f;
+        if(FactsOf(folder,names[i],f) && saves::IniValue(f.ini,"listing")==listed && saves::IniValue(f.ini,"console")==console.text &&
+           saves::IniValue(f.ini,"computer")==computer && saves::IniValue(f.ini,"restored_from").empty()) return names[i];
+    }
+    return std::string();
+}
+
+// How a look at a console's saves went: checked; couldn't read it (asked
+// again later); or not now: another session has its FTP server, a copy
+// writes there, or it's leaving Aurora (it stays asked for, and the next
+// console goes first).
+enum FollowResult { FollowChecked, FollowUnread, FollowNotNow };
+
+// Checks every profile on console against the backups (see above).
+FollowResult FollowConsole(Console& console) {
     Options o=Current();
     std::string folder=SavesFolder(o);
-    if(!o.saveFollow || !o.saveBackup || folder.empty()) return true;
-    std::vector<saves::Backup> list=saves::List(folder);
-    if(list.empty()) return true;
-    std::map<DWORD,std::vector<std::string> > byTitle;  // Oldest first.
-    for(size_t i=list.size();i-->0;) byTitle[list[i].titleId].push_back(list[i].name);
-    const std::string here=std::string(console.text)+"@"+(o.syncName.empty() ? ComputerName() : o.syncName);
-    std::lock_guard<std::mutex> ftpHold(FtpLockFor(console.address));
+    if(!o.saveBackup || folder.empty()) return FollowChecked;
+    std::set<DWORD> library;  // This server's games: their saves are looked at.
+    {
+        std::vector<IsoFile> games=LatestGames();
+        for(size_t i=0;i<games.size();++i) if(games[i].titleId) library.insert(games[i].titleId);
+    }
+    if(library.empty() && (!o.saveFollow || saves::List(folder).empty())) return FollowChecked;
+    const std::string here=std::string(console.text)+"@"+HereName(o);
+    std::set<std::string> prefilled;  // Backups read (or tried) before its FTP server was taken.
+    if(o.saveFollow) {
+        // What the backups say is read before its FTP server is taken (once
+        // each, see FactsOf), for each game not checked with these backups.
+        std::vector<saves::Backup> all=saves::List(folder);
+        std::map<std::string,std::string> done;
+        {
+            std::lock_guard<std::mutex> hold(FollowLock);
+            std::map<DWORD,std::map<std::string,std::string> >::const_iterator d=FollowDone.find(console.address);
+            if(d!=FollowDone.end()) done=d->second;
+        }
+        std::map<DWORD,std::vector<std::string> > names;  // Oldest first (all is newest first).
+        std::set<std::string> there;
+        for(size_t i=all.size();i-->0;) {
+            names[all[i].titleId].push_back(all[i].name);
+            there.insert(folder+"|"+all[i].name);
+        }
+        {
+            // Those of backups deleted since are forgotten.
+            std::lock_guard<std::mutex> hold(FactsLock);
+            for(std::map<std::string,BackupFacts>::iterator f=FactsCache.lower_bound(folder+"|");f!=FactsCache.end() && !f->first.compare(0,folder.size()+1,folder+"|");)
+                if(!there.count(f->first)) FactsCache.erase(f++);
+                else ++f;
+        }
+        for(std::map<DWORD,std::vector<std::string> >::const_iterator t=names.begin();t!=names.end();++t) {
+            char title[9]; snprintf(title,sizeof(title),"%08X",(unsigned)t->first);
+            std::map<std::string,std::string>::const_iterator d=done.find(title);
+            const std::string key=BackupsKey(t->second)+"|";
+            if(d!=done.end() && !d->second.compare(0,key.size(),key)) continue;
+            for(size_t b=0;b<t->second.size();++b) {
+                BackupFacts f;
+                FactsOf(folder,t->second[b],f);
+                prefilled.insert(t->second[b]);
+            }
+        }
+    }
+    // Not waiting while another session has its FTP server (a push, a
+    // restore): the other consoles' saves would wait too.
+    std::unique_lock<std::mutex> ftpHold(FtpLockFor(console.address),std::try_to_lock);
+    if(!ftpHold.owns_lock()) return FollowNotNow;
+    // A game or the party wheel started meanwhile: once it's back.
+    if(console.launchedAt!=0 || ShowsWheel(console.text) || !InAuroraNow(console)) return FollowNotNow;
+    Busy busy(&console);
     FtpClient ftp(console.address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
     std::vector<std::string> on;
     std::string error;
-    if(!ftp.Open() || !saves::ProfilesOn(ftp,on,error)) return false;
+    if(!ftp.Open() || !saves::ProfilesOn(ftp,on,error)) return FollowUnread;
     std::string profiles;
     for(size_t i=0;i<on.size();++i) profiles+=on[i]+",";
-    int put=0;
-    bool changed=false;
+    // Saves that changed with no game seen ending: backed up (see above).
+    // Only the listings are read, so this costs the console little.
+    std::map<DWORD,std::string> listings;
+    std::map<DWORD,std::string> first;  // Games that had no backup at all, backed up from it just now: that backup.
+    if(!library.empty() && !saves::Listings(ftp,library,listings,error)) { XboxLog(console,"couldn't look at its saves: %s",error.c_str()); return FollowUnread; }
+    for(std::map<DWORD,std::string>::const_iterator l=listings.begin();l!=listings.end();++l) {
+        // Saves that failed as they're listed now wait (see SaveFailed).
+        if(FailedBefore(console.address,l->first,l->second)) continue;
+        SavesLook was;
+        bool known=ListedBefore(console,o,l->first,was);
+        if(known && was.listing==l->second) continue;
+        // Nor saves the follow found all in backups as they're listed now,
+        // such as the newest it put there before a restart.
+        if(o.saveFollow && KeptAsListed(console.address,l->first,l->second)) continue;
+        // Played on from the newest saves (no newer backup came since these
+        // were last backed up or put here), or no backup of the game yet:
+        // backed up as after a game here. Else another console may have
+        // played since too: the follow below backs them up and asks.
+        std::string newest=NewestBackup(folder,l->first);
+        if(o.saveFollow && !newest.empty() && !(known && was.newest==newest)) continue;
+        std::string game=GameOf(l->first);
+        if(known) XboxLog(console,"the saves of %s on it changed since their last backup (played in Aurora?), so they're backed up.",game.c_str());
+        else XboxLog(console,"the saves of %s on it have no backup yet, so they're backed up.",game.c_str());
+        saves::Result r;
+        if(!SaveGame(console,ftp,l->first,game,o,r,error)) {
+            if(!OnlyThatGame(console,ftp,l->first,l->second)) return FollowUnread;
+        } else if(newest.empty() && r.files && !r.same) first[l->first]=r.name;
+    }
+    std::vector<saves::Backup> list;
+    if(o.saveFollow) list=saves::List(folder);
+    if(list.empty()) { ftp.Close(); return FollowChecked; }
+    std::map<DWORD,std::vector<std::string> > byTitle;  // Oldest first.
+    for(size_t i=list.size();i-->0;) byTitle[list[i].titleId].push_back(list[i].name);
+    bool changed=false, lookAgain=false;
     for(std::map<DWORD,std::vector<std::string> >::const_iterator t=byTitle.begin();t!=byTitle.end();++t) {
         char title[9]; snprintf(title,sizeof(title),"%08X",(unsigned)t->first);
-        const std::string checked=t->second.back()+"|"+profiles;
+        // A game of this server is looked at again when its saves here changed.
+        const bool ours=library.count(t->first)>0;
+        std::map<DWORD,std::string>::const_iterator l=listings.find(t->first);
+        std::string listed=l==listings.end() ? std::string() : l->second;
+        const std::string key=BackupsKey(t->second);
+        std::string checked=key+"|"+profiles+"|"+listed;
         {
             std::lock_guard<std::mutex> hold(FollowLock);
-            if(FollowDone[console.address][title]==checked) continue;
+            std::map<DWORD,std::map<std::string,std::string> >::const_iterator d=FollowDone.find(console.address);
+            if(d!=FollowDone.end() && d->second.count(title) && d->second.find(title)->second==checked) continue;
+        }
+        if(FailedBefore(console.address,t->first,listed)) continue;
+        // Its only backup was just made of these saves: there's nothing to
+        // put on it or ask about, nor to download again to compare.
+        std::map<DWORD,std::string>::const_iterator made=first.find(t->first);
+        if(made!=first.end() && t->second.size()==1 && t->second[0]==made->second) { Followed(console.address,title,checked,ours && !listed.empty(),o); continue; }
+        // Backups not read before its FTP server was taken (a start forgot
+        // them, or one was just made above): read before its next look,
+        // which comes right after this one, not while the console waits.
+        bool unread=false;
+        for(size_t b=0;b<t->second.size() && !unread;++b) unread=!prefilled.count(t->second[b]) && !FactsKnown(folder,t->second[b]);
+        if(unread) {
+            { std::lock_guard<std::mutex> hold(FollowLock); FollowDone[console.address].erase(title); }
+            lookAgain=true;
+            continue;
         }
         // Each profile's newest saves of this game, and every saves it had.
-        struct Newest { std::string name, digest, from; std::set<std::string> seen; std::map<std::string,std::string> files; };
+        struct Newest { std::string name, digest, from, ini; std::set<std::string> seen; };
         std::map<std::string,Newest> newest;
         for(size_t b=0;b<t->second.size();++b) {
-            std::map<std::string,std::string> files;
-            if(!saves::Read(folder,t->second[b],files,error)) continue;
-            const std::string ini=files["save.ini"];
-            bool restored=!saves::IniValue(ini,"restored_from").empty(), held=saves::IniValue(ini,"held")=="1";
+            BackupFacts f;
+            if(!FactsOf(folder,t->second[b],f)) continue;
+            const std::string restoredFor=saves::IniValue(f.ini,"restored_for"), heldFor=saves::IniValue(f.ini,"held");
+            bool restored=!saves::IniValue(f.ini,"restored_from").empty();
             for(size_t p=0;p<on.size();++p) {
-                std::string mine=saves::ProfileSaves(files,on[p]);
-                if(mine.empty()) continue;
+                std::map<std::string,std::string>::const_iterator mine=f.digests.find(on[p]);
+                if(mine==f.digests.end()) continue;
                 Newest& n=newest[on[p]];
-                std::string digest=web::Sha256Hex(mine);
-                if(!held && (!n.seen.count(digest) || restored)) { n.name=t->second[b]; n.digest=digest; n.from=FromOf(files); n.files=files; }
+                const std::string& digest=mine->second;
+                // Held only for the profiles a question was about (see
+                // SaveGame; all in it for held=1), and a restore makes these
+                // the newest only for the profiles it put back (all in it, for
+                // a backup that doesn't say).
+                bool held=heldFor=="1" || Names(heldFor,on[p]);
+                bool putBack=restored && (restoredFor.empty() || Names(restoredFor,on[p]));
+                if(!held && (!n.seen.count(digest) || putBack)) { n.name=t->second[b]; n.digest=digest; n.from=FromIn(f.ini); n.ini=f.ini; }
                 n.seen.insert(digest);
             }
         }
-        if(newest.empty()) {
-            std::lock_guard<std::mutex> hold(FollowLock);
-            FollowDone[console.address][title]=checked;
-            continue;
-        }
-        std::map<std::string,std::string> there;
-        if(!saves::Collect(ftp,t->first,there,error)) { XboxLog(console,"couldn't read the saves of %s to compare: %s",title,error.c_str()); return false; }
+        if(newest.empty() && (!ours || listed.empty())) { Followed(console.address,title,checked,false,o); continue; }
         std::string game=GameOf(t->first);
         if(game.empty()) game=title;
         std::vector<std::string> push;
         std::vector<SaveConflict> found;
-        bool backUp=false;
-        for(std::map<std::string,Newest>::iterator n=newest.begin();n!=newest.end();++n) {
-            if(n->second.name.empty()) continue;  // Only held backups of it.
-            std::string mine=saves::ProfileSaves(there,n->first), digest=mine.empty() ? std::string() : web::Sha256Hex(mine);
-            if(digest==n->second.digest) continue;
-            {
-                // Asked already: wait for the answer.
-                std::lock_guard<std::mutex> hold(FollowLock);
-                bool open=false;
-                for(size_t i=0;i<Conflicts2.size() && !open;++i)
-                    open=Conflicts2[i].address==console.text && Conflicts2[i].title==title && Conflicts2[i].xuid==n->first;
-                if(open) continue;
+        bool backUp=false, asked=false;
+        // What's to do, by each profile's saves there (by digest): the
+        // newest put on it (push), its saves backed up (backUp), the
+        // dashboard asking which to keep (found), or nothing while a
+        // question waits (asked).
+        auto decide=[&](const std::map<std::string,std::string>& there) {
+            push.clear(); found.clear(); backUp=false; asked=false;
+            // A profile's saves here that no backup has any of: backed up, there's nothing to ask.
+            for(size_t p=0;p<on.size();++p) if(!newest.count(on[p]) && there.count(on[p])) backUp=true;
+            for(std::map<std::string,Newest>::iterator n=newest.begin();n!=newest.end();++n) {
+                if(n->second.name.empty()) continue;  // Only held backups of it.
+                std::map<std::string,std::string>::const_iterator mine=there.find(n->first);
+                std::string digest=mine==there.end() ? std::string() : mine->second;
+                if(digest==n->second.digest) continue;
+                {
+                    // Asked already: wait for the answer.
+                    std::lock_guard<std::mutex> hold(FollowLock);
+                    bool open=false;
+                    for(size_t i=0;i<Conflicts2.size() && !open;++i)
+                        open=Conflicts2[i].address==console.text && Conflicts2[i].title==title && Conflicts2[i].xuid==n->first;
+                    if(open) { asked=true; continue; }
+                }
+                if(digest.empty() || n->second.seen.count(digest)) { push.push_back(n->first); continue; }
+                backUp=true;
+                // The newest came from somewhere else, or from a backup that
+                // doesn't say where (made before backups said): both played
+                // since, maybe, so the dashboard asks.
+                if(n->second.from!=here) {
+                    SaveConflict c;
+                    c.address=console.text; c.title=title; c.xuid=n->first; c.game=config::ToUtf8(game);
+                    c.gamertag=saves::IniValue(n->second.ini,"profile_"+n->first); c.newest=n->second.name; c.from=n->second.from; c.digest=digest;
+                    found.push_back(c);
+                }
             }
-            if(mine.empty() || n->second.seen.count(digest)) { push.push_back(n->first); continue; }
-            backUp=true;
-            if(!n->second.from.empty() && n->second.from!=here) {
-                SaveConflict c;
-                c.address=console.text; c.title=title; c.xuid=n->first; c.game=config::ToUtf8(game);
-                c.gamertag=GamertagIn(n->second.files,n->first); c.newest=n->second.name; c.from=n->second.from; c.digest=digest;
-                found.push_back(c);
+        };
+        // Saves listed as they were when a backup was made of them here are
+        // taken for that backup's, with no download, but only to tell that
+        // there's nothing to do: a listing is sizes and times to the minute,
+        // so before anything is put over them or backed up, the saves
+        // themselves are downloaded and compared.
+        std::string same=ours && !listed.empty() ? BackupListed(console,o,folder,t->second,listed) : std::string();
+        BackupFacts sameFacts;
+        const bool byListing=!same.empty() && FactsOf(folder,same,sameFacts);
+        if(byListing) decide(sameFacts.digests);
+        if(!byListing || backUp || !push.empty()) {
+            std::map<std::string,std::string> files, there;
+            if(!saves::Collect(ftp,t->first,files,error)) {
+                XboxLog(console,"couldn't read the saves of %s to compare: %s",title,error.c_str());
+                if(!OnlyThatGame(console,ftp,t->first,listed)) return FollowUnread;
+                continue;
+            }
+            for(size_t p=0;p<on.size();++p) {
+                std::string mine=saves::ProfileSaves(files,on[p]);
+                if(!mine.empty()) there[on[p]]=web::Sha256Hex(mine);
+            }
+            decide(there);
+        }
+        // The newest go on first, so the backup below has them as the
+        // console does (its listing= then tells nothing changed since). They
+        // touch only profiles whose saves there are in a backup already, or
+        // that have none.
+        if(!push.empty()) {
+            // Written alone: a copy to it goes first, and one started now waits.
+            PushMark mark(console.address);
+            if(!mark.marked) return FollowNotNow;
+            std::map<std::string,std::map<std::string,std::string> > read;  // Backups read, by name.
+            for(size_t i=0;i<push.size();++i) {
+                Newest& n=newest[push[i]];
+                if(!read.count(n.name) && !saves::Read(folder,n.name,read[n.name],error)) {
+                    read.erase(n.name);
+                    XboxLog(console,"couldn't put the newer saves of %s on it: %s",game.c_str(),error.c_str());
+                    return FollowUnread;
+                }
+                int written=0;
+                // Just the newest: the profile's other files there are older saves, in a backup already.
+                if(!saves::PutFiles(ftp,read[n.name],push[i],written,error,true)) { XboxLog(console,"couldn't put the newer saves of %s on it: %s",game.c_str(),error.c_str()); return FollowUnread; }
+                std::string who=saves::IniValue(n.ini,"profile_"+push[i]);
+                if(who.empty()) who=push[i];
+                XboxLog(console,"put %s's newest saves of %s on it (%s, %d file(s)).",who.c_str(),game.c_str(),n.name.c_str(),written);
+                XboxEvent(console,EventGood,"Saves of "+game+" brought over",who+"'s newest saves of "+game+" are on "+console.text+" now");
             }
         }
         if(backUp) {
             saves::Result r;
-            std::string extra=found.empty() ? std::string() : "held=1\r\n";
-            if(!SaveGame(console,ftp,t->first,game,o,r,error,extra)) return false;
+            // Held for the profiles about to be asked about (see SaveGame),
+            // and the newest the question offers stay however few are kept.
+            std::string hold;
+            std::set<std::string> spare;
+            for(size_t i=0;i<found.size();++i) { hold+=(i ? "," : "")+found[i].xuid; spare.insert(found[i].newest); }
+            if(!SaveGame(console,ftp,t->first,game,o,r,error,std::string(),hold,spare)) {
+                // As listed with what was put there, it failed (see SaveFailed).
+                if(!push.empty() && ours) listed=ListedNow(console,ftp,o,t->first);
+                if(!OnlyThatGame(console,ftp,t->first,listed)) return FollowUnread;
+                continue;
+            }
             for(size_t i=0;i<found.size();++i) found[i].held=r.name;
             changed=true;
         }
@@ -4812,27 +5859,27 @@ bool FollowConsole(Console& console) {
             SaveConflicts(o);
             for(size_t i=0;i<found.size();++i) {
                 std::string who=found[i].gamertag.empty() ? found[i].xuid : found[i].gamertag;
-                XboxLog(console,"%s's saves of %s here differ from the newest from %s: both kept; the dashboard asks which to keep.",who.c_str(),game.c_str(),found[i].from.c_str());
-                XboxEvent(console,EventWarning,"Which saves of "+game+"?",who+"'s saves of "+game+" on "+console.text+" differ from the newest from "+found[i].from+". Choose which to keep under Settings, Backups.");
+                std::string from=PlaceOf(found[i].from);
+                XboxLog(console,"%s's saves of %s here differ from the newest from %s: both kept; the dashboard asks which to keep.",who.c_str(),game.c_str(),from.c_str());
+                XboxEvent(console,EventWarning,"Which saves of "+game+"?",who+"'s saves of "+game+" on "+console.text+" differ from the newest from "+from+". Both are kept: choose which to use under Settings, Backups.");
             }
         }
-        for(size_t i=0;i<push.size();++i) {
-            Newest& n=newest[push[i]];
-            int written=0;
-            if(!saves::PutFiles(ftp,n.files,push[i],written,error)) { XboxLog(console,"couldn't put the newer saves of %s on it: %s",game.c_str(),error.c_str()); return false; }
-            std::string who=GamertagIn(n.files,push[i]);
-            if(who.empty()) who=push[i];
-            XboxLog(console,"put %s's newest saves of %s on it (%s, %d file(s)).",who.c_str(),game.c_str(),n.name.c_str(),written);
-            XboxEvent(console,EventGood,"Saves of "+game+" brought over",who+"'s newest saves of "+game+" are on "+console.text+" now");
-            ++put;
+        // Its saves as they look now, all in backups (put there, the same as
+        // the newest, or backed up): a change later is a game played on them.
+        if(ours) {
+            if(!push.empty()) listed=ListedNow(console,ftp,o,t->first);
+            else if(!backUp && !asked) SawListing(console.address,t->first,listed,t->second.back());
+            checked=key+"|"+profiles+"|"+listed;
         }
-        std::lock_guard<std::mutex> hold(FollowLock);
         // A backup made here changes the newest: checked again next time.
-        FollowDone[console.address][title]=backUp ? std::string() : checked;
+        // Kept over a start only with no question waiting: then all its
+        // saves there are in backups as listed (see KeptAsListed).
+        Followed(console.address,title,backUp ? std::string() : checked,ours && !listed.empty() && !asked,o);
     }
     ftp.Close();
     if(changed) SyncSoon();
-    return true;
+    if(lookAgain) FollowSoon(console.address);
+    return FollowChecked;
 }
 
 // The dashboard's answer to a conflict: keep "console" (its saves become the
@@ -4853,28 +5900,47 @@ bool ResolveConflict(const web::Value& v, std::string& error) {
     std::string folder=SavesFolder(o);
     if(keep=="console") {
         std::string made;
-        if(!saves::Copy(folder,c.held,"held","restored_from="+c.held+"\r\n",made,error)) return false;
+        // Only this profile's saves, made the newest for it alone: the other
+        // profiles' in that backup may be older than their newest by now.
+        if(!saves::Copy(folder,c.held,"held","restored_from="+c.held+"\r\nrestored_for="+c.xuid+"\r\n",c.xuid,made,error)) return false;
         Log("Saves of %s: keeping the ones from %s (%s), for every console.",c.game.c_str(),c.address.c_str(),made.c_str());
     } else if(keep=="other") {
-        DWORD at=inet_addr(c.address.c_str());
+        DWORD at=inet_addr(c.address.c_str()), titleId=DWORD(strtoul(c.title.c_str(),NULL,16));
         Console* console=at==INADDR_NONE ? NULL : ConsoleIfKnown(at);
         if(!console || !InAuroraNow(*console)) { error="Turn on "+c.address+" and go to Aurora first, so its saves can be changed."; return false; }
+        // The wheel app's FTP server shows only the guests' profiles.
+        if(ShowsWheel(console->text)) { error=c.address+" shows the party wheel. Go back to Aurora first."; return false; }
         std::map<std::string,std::string> files;
         if(!saves::Read(folder,c.newest,files,error)) return false;
+        std::string game=GameOf(titleId);
+        if(game.empty()) game=c.title;
+        Busy busy(console);
         std::lock_guard<std::mutex> ftpHold(FtpLockFor(console->address));
+        // Written alone: a copy started meanwhile waits for this (marked once
+        // its FTP server is this one's, as in RestoreSaves).
+        PushMark mark(console->address);
+        if(!mark.marked) { error=CopyingNow; return false; }
         FtpClient ftp(console->address,o.ftpPort,o.ftpUser.c_str(),o.ftpPassword.c_str(),15);
+        if(!ftp.Open()) { error=std::string("Can't reach Aurora's FTP server on ")+console->text+": "+ftp.Error(); return false; }
+        // Its saves now are kept first (held for the profile, as the question
+        // is still open, so they don't become its newest), in case it played
+        // since they were: only the chosen ones stay there.
+        saves::Result r;
+        if(!SaveGame(*console,ftp,titleId,game,o,r,error)) { error="The saves there now couldn't be backed up first, so nothing was changed: "+error; return false; }
         int written=0;
-        if(!ftp.Open() || !saves::PutFiles(ftp,files,c.xuid,written,error)) { if(error.empty()) error=ftp.Error(); return false; }
+        if(!saves::PutFiles(ftp,files,c.xuid,written,error,true)) return false;
+        ListedNow(*console,ftp,o,titleId);
         ftp.Close();
-        XboxLog(*console,"put the saves of %s from %s on it, as chosen (its own are kept in %s).",c.game.c_str(),c.from.c_str(),c.held.c_str());
+        const std::string kept=r.files ? r.name : c.held;
+        XboxLog(*console,"put the saves of %s from %s on it, as chosen (its own are kept in %s).",c.game.c_str(),PlaceOf(c.from).c_str(),kept.c_str());
     } else { error="Choose which saves to keep."; return false; }
     {
         std::lock_guard<std::mutex> hold(FollowLock);
         for(size_t i=0;i<Conflicts2.size();++i)
             if(Conflicts2[i].address==address && Conflicts2[i].title==title && Conflicts2[i].xuid==xuid) { Conflicts2.erase(Conflicts2.begin()+i); break; }
-        FollowDone.clear();
     }
     SaveConflicts(o);
+    ForgetFollowed(o);
     FollowAllSoon();
     SyncSoon();
     return true;
@@ -4899,8 +5965,9 @@ void FollowStep() {
     if(Now()-lookedAt>60) {
         lookedAt=Now();
         // Every 10 minutes all of them: a profile put on a console since (by
-        // hand, or by a party) gets its saves too. Games already checked with
-        // the same profiles cost one look at the console's profiles.
+        // hand, or by a party) gets its saves too, and saves a game started
+        // in Aurora wrote are backed up. Games already checked with the same
+        // profiles and saves cost a look at the FTP listings, no download.
         bool all=Now()-allAt>600;
         if(all) allAt=Now();
         std::vector<Console*> consoles=AllConsoles();
@@ -4911,12 +5978,21 @@ void FollowStep() {
     { std::lock_guard<std::mutex> hold(FollowLock); asked.assign(FollowAsked.begin(),FollowAsked.end()); }
     for(size_t i=0;i<asked.size();++i) {
         Console* console=ConsoleIfKnown(asked[i]);
-        if(console && !InAuroraNow(*console)) continue;
+        // It stays asked for while it isn't in Aurora, while a game started
+        // from the dashboard hasn't been seen ending, while the backup after
+        // a game waits (it comes first: a look now would back the saves up
+        // too, downloading them twice), while it shows the party wheel,
+        // whose FTP server shows only offline profiles, and while a copy
+        // writes to it (saves put there beside it would be unreadable).
+        if(console && (!InAuroraNow(*console) || console->launchedAt!=0 || SavesQueued(console->address) || ShowsWheel(console->text) ||
+                       CopyingTo(console->address))) continue;
         { std::lock_guard<std::mutex> hold(FollowLock); FollowAsked.erase(asked[i]); }
         if(!console) continue;
-        bool ok=FollowConsole(*console);
+        FollowResult result=FollowConsole(*console);
         std::lock_guard<std::mutex> hold(FollowLock);
-        if(!ok) FollowDone.erase(asked[i]);
+        // Another session has it now: asked for still, and the next one goes.
+        if(result==FollowNotNow) { FollowAsked.insert(asked[i]); continue; }
+        if(result==FollowUnread) FollowDone.erase(asked[i]);
         else FollowDone[asked[i]];  // Checked: not asked for again by the minute's look.
         return;
     }
@@ -5325,7 +6401,7 @@ std::vector<ConsoleUpdates> UpdatesOf(const std::vector<std::string>& only) {
         for(size_t i=0;i<consoles.size();++i) {
             const Console& c=*consoles[i];
             if(only.empty() ? i!=k : only[k]!=c.text) continue;
-            if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+            if(only.empty() && c.Forgotten()) continue;
             ConsoleUpdates u;
             u.address=c.text; u.read=c.titleUpdatesRead!=0; u.readAt=c.titleUpdatesRead; u.error=c.titleUpdatesError; u.updates=c.titleUpdates;
             out.push_back(u);
@@ -5522,6 +6598,7 @@ void State(web::Reply& out) {
     j.Set("restartAurora",o.restartAurora).Set("auroraWebUser",o.auroraWebUser).Set("auroraWebPasswordSet",!o.auroraWebPassword.empty());
     j.Set("auroraWebPort",o.auroraWebPort).Set("followAddress",o.followAddress).Set("keepAwake",o.keepAwake).Set("autoOffMinutes",o.autoOffMinutes);
     j.Set("showName",o.showName).Set("tidyAurora",o.tidyAurora).Set("pluginSet",o.pluginSet).Set("pluginKit",o.pluginKit);
+    j.Set("statsShare",o.statsShare).Set("statsOn",!o.statsUrl.empty());
 #ifdef _WIN32
     if(InTray) j.Set("startWithWindows",StartsWithWindows());
 #endif
@@ -5564,11 +6641,11 @@ void State(web::Reply& out) {
             Console& c=*consoles[i];
             total+=c.sent;
             rate+=c.RateAt(last);
+            if(c.Forgotten()) continue;
             long long at=c.seenAt;
-            if(c.hiddenAt!=-2 && at<=c.hiddenAt && !c.connections) continue;  // Forgotten.
             // Its own name, or as last read (the settings file's).
-            std::string name=c.name, id=c.id;
-            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) { name=known[k].name; id=known[k].id; }
+            std::string name=c.name, id=c.identity.udn;
+            for(size_t k=0;k<known.size() && name.empty();++k) if(known[k].address==c.text) name=known[k].name;
             j.Open('{').Set("address",c.text).Set("name",name).Set("id",id).Set("connections",c.connections.load()).Set("sent",(unsigned long long)c.sent.load());
             j.Set("ftp",c.ftp.load()).Set("synced",c.synced.load()).Set("mounted",config::ToUtf8(WithoutIso(c.mounted))).Set("push",c.push.load());
             if(c.pushTotal) j.Key("pushing").Open('{').Set("done",c.pushDone.load()).Set("total",c.pushTotal.load()).Close('}');
@@ -5592,7 +6669,7 @@ void State(web::Reply& out) {
         bool listed=false;
         for(size_t i=0;i<consoles.size() && !listed;++i) listed=known[k].address==consoles[i]->text;
         if(listed) continue;
-        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].id).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
+        j.Open('{').Set("address",known[k].address).Set("name",known[k].name).Set("id",known[k].identity.udn).Set("connections",0).Set("sent",0).Set("ftp",0).Set("synced",0LL).Set("mounted","");
         j.Set("playing",false).Set("inAurora",false).Set("ping",-1).Set("answers",false).Set("offline",false).Set("answered",0LL);
         j.Set("push",o.xboxes.empty() || std::find(o.xboxes.begin(),o.xboxes.end(),inet_addr(known[k].address.c_str()))!=o.xboxes.end());
         j.Set("seen",known[k].seen).Key("rate").Open('[').Close(']').Key("events").Open('[').Close(']');
@@ -6366,7 +7443,11 @@ std::string PluginServerOnConsole(FtpClient& ftp, const std::string& folder, std
 // but not now, no NetISO server answers there, and this computer reaches the
 // console from an address on the console's own network (not Docker's). The
 // plugins read the file as the console starts, so it needs a restart then.
+std::string BuiltInPluginSha();
 const double FollowQuietSeconds = 600;
+// server= in the example NetDisc360.ini released with the plugin
+// (store/NetDisc360.ini): a placeholder, not a server.
+const char ExampleServer[]="192.168.1.1";
 void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options& o) {
     long long seen=console.seenAt;
     if(console.connections>0 || (seen>=0 && Now()*1000-seen<FollowQuietSeconds*1000)) return;
@@ -6420,6 +7501,9 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         DWORD before=inet_addr(old.c_str());
         bool had;
         { std::lock_guard<std::mutex> hold(SettingsLock); had=std::find(OwnAddresses.begin(),OwnAddresses.end(),old)!=OwnAddresses.end(); }
+        // The example NetDisc360.ini on the release names ExampleServer
+        // until it's filled in: it gets this computer's address the same way.
+        if(old==ExampleServer) had=true;
         if(old==now || before==INADDR_NONE || !before || !had || std::find(current.begin(),current.end(),old)!=current.end()) continue;
         IsvrClient probe(3);
         if(probe.Connect(before,o.port,3) && probe.Ping()) {
@@ -6429,7 +7513,8 @@ void FollowAddress(Console& console, PushState& s, FtpClient& ftp, const Options
         }
         std::string fixed=text.substr(0,at)+now+text.substr(stop);
         if(!StoreChecked(ftp,path,fixed)) { XboxLog(console,"couldn't write %s: %s",path.c_str(),ftp.Error()); return; }
-        XboxLog(console,"its %s (%s) named %s, this computer's address before; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),now);
+        XboxLog(console,"its %s (%s) named %s, %s; it names %s now. Restart the Xbox so it reads it.",file.c_str(),path.c_str(),old.c_str(),
+                old==ExampleServer ? "the example address it came with" : "this computer's address before",now);
         XboxEvent(console,EventWarning,std::string("Restart the Xbox: it looks for this PC at its new address, ")+now);
 #ifdef _WIN32
         if(InTray) Notify("Restart your Xbox",std::string("This PC's address changed to ")+now+". "+console.text+" was told; restart the Xbox so it finds the games again.","#consoles");
@@ -6548,7 +7633,11 @@ void CheckConsole(const web::Value& body, web::Reply& out) {
         bool found=!path.empty() && ftp.Retrieve(path.c_str(),data,16<<20);
         if(!found && !ftp.Missing()) ftp.Close();
         j.Set("found",found);
-        if(found) j.Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        if(found) j.Set("size",(long long)data.size()).Set("sha256",sha);
+        // NetDisc360.xex: whether it is the one this server carries (its
+        // version, since releases ship the plugin only inside a 7z now).
+        if(found && !strcmp(kind,"tiles")) j.Set("sameAsServer",sha==BuiltInPluginSha());
         // NetDisc360.xex's own drive: the server it connects to, found where
         // the plugin looks (plugin/main.cpp, PluginServer).
         if(found && !strcmp(kind,"tiles")) {
@@ -6909,7 +7998,7 @@ bool ChangeSettings(const web::Value& v, std::string& error) {
     if(next.webLan!=was.webLan) StartWeb(Current(),true);
     // Saves follow the profile again: every console is checked anew.
     if((next.saveFollow && !was.saveFollow) || (next.saveBackup && !was.saveBackup)) {
-        { std::lock_guard<std::mutex> hold(FollowLock); FollowDone.clear(); }
+        ForgetFollowed(next);
         FollowAllSoon();
     }
     if(!changed.empty()) {
@@ -7067,6 +8156,7 @@ void SyncPass(const Options& o) {
     if(report.sent || report.got) Log("Sync: sent %d and fetched %d backup(s) and play histories%s.",report.sent,report.got,
                                       savesGot ? " (new save backups from your other computers are under Saves)" : "");
     for(size_t i=0;i<report.notes.size() && i<5;++i) Log("Sync: %s",config::FromUtf8(report.notes[i]).c_str());
+    for(size_t i=0;i<report.left.size();++i) Log("Sync: %s",config::FromUtf8(report.left[i]).c_str());
 }
 
 void SyncLoop() {
@@ -7148,6 +8238,168 @@ void SyncApi(const std::string& what, const web::Value& v, web::Reply& out) {
     web::Json j;
     j.Open('{').Set("ok",true);
     SyncJson(j,Current());
+    j.Close('}');
+    out.body=j.Text();
+}
+
+// Anonymous usage statistics (stats.h) -------------------------------------------
+
+// Seconds after the start before the first report (--stats-delay for the
+// tests), then one a day; one that failed is tried again an hour later.
+double StatsDelay = 600;
+const double StatsEvery = 86400, StatsRetry = 3600;
+std::mutex StatsStateLock;
+struct StatsState {
+    long long last, lastOk;  // Unix times of the last report tried and the last one that went.
+    std::string error;       // Why the last one didn't go ("" if it did).
+    std::string everyone;    // Everyone's totals, as the Worker gave them, and when (Now()).
+    double everyoneAt;
+    StatsState() : last(0), lastOk(0), everyoneAt(-1e9) {}
+} StatsNow;
+std::atomic<bool> StatsAsked(false);
+
+// Prefer current evidence at an address. A saved console may not have
+// reconnected since startup, and a new one may not have been saved yet.
+long long StatsConsoleCount() {
+    consoleid::Endpoints endpoints;
+    {
+        std::lock_guard<std::mutex> hold(SettingsLock);
+        for(const auto& c:Known) endpoints[c.address]=c.identity;
+    }
+    {
+        std::lock_guard<std::mutex> hold(ConsoleLock);
+        for(size_t i=0;i<Consoles.size();++i) {
+            const Console& c=*Consoles[i];
+            if(c.Forgotten()) endpoints.erase(c.text);
+            else endpoints[c.text]=c.identity;
+        }
+    }
+    return consoleid::Count(endpoints);
+}
+
+// The report as it would be sent now (with the install id o has, or a
+// stand-in for the preview before there is one).
+std::string StatsReport(const Options& o) {
+    stats::Facts f;
+    f.install=o.statsId.empty() ? std::string(32,'0') : o.statsId;
+    f.version=NETDISC_VERSION;
+    f.system=stats::System(InDocker);
+    {
+        std::lock_guard<std::mutex> hold(GamesListLock);
+        f.games=(long long)GamesList.size();
+        for(size_t i=0;i<GamesList.size();++i) {
+            const IsoFile& g=GamesList[i];
+            if(g.xbe) ++f.xbox1;
+            if(g.kind==DiscIso) ++f.iso; else if(g.kind==DiscCso) ++f.compressed; else if(g.kind==DiscGod) ++f.god; else ++f.extracted;
+        }
+    }
+    f.consoles=StatsConsoleCount();
+    {
+        double seconds=0;
+        std::lock_guard<std::mutex> hold(PlaysLock);
+        for(std::map<std::string,Played>::const_iterator p=Plays.begin();p!=Plays.end();++p) seconds+=p->second.seconds;
+        f.hoursPlayed=(long long)(seconds/3600);
+    }
+    f.tileMode=o.tileMode;
+    // Which features are on (the Worker knows exactly these names).
+    const std::pair<const char*,bool> features[]={
+        std::make_pair("tray",InTray), std::make_pair("password",!web::PasswordHash().empty()), std::make_pair("otherDevices",o.webLan || o.webAddress!="127.0.0.1"),
+        std::make_pair("sync",!o.syncKey.empty()), std::make_pair("saveBackups",o.saveBackup), std::make_pair("savesFollow",o.saveBackup && o.saveFollow),
+        std::make_pair("tuAuto",o.tuAuto), std::make_pair("updateCheck",o.updateCheck), std::make_pair("updateAuto",o.updateAuto),
+        std::make_pair("auroraScripts",o.auroraScripts), std::make_pair("tidyAurora",o.tidyAurora), std::make_pair("autoOff",o.autoOffMinutes>0),
+        std::make_pair("showName",o.showName), std::make_pair("skipInstalled",o.skipInstalled), std::make_pair("wake",o.wake),
+    };
+    for(size_t i=0;i<sizeof(features)/sizeof(features[0]);++i) if(features[i].second) f.features.push_back(features[i].first);
+    return stats::Report(f);
+}
+
+void StatsLoop() {
+    double next=Now()+StatsDelay;
+    for(int tick=0;;++tick) {
+        Sleep(1000);
+        if(tick%60==0) stats::Keep();
+        if(!StatsAsked && Now()<next) continue;
+        StatsAsked=false;
+        Options o=Current();
+        if(o.statsShare!="yes" || o.statsId.empty() || o.statsUrl.empty()) { next=Now()+StatsRetry; continue; }
+        stats::Keep();
+        std::string error;
+        bool sent=stats::Send(o.statsUrl,StatsReport(o),error);
+        next=Now()+(sent ? StatsEvery : StatsRetry);
+        std::lock_guard<std::mutex> hold(StatsStateLock);
+        bool told=!StatsNow.error.empty();
+        StatsNow.last=(long long)time(NULL);
+        if(sent) StatsNow.lastOk=StatsNow.last;
+        StatsNow.error=sent ? std::string() : error;
+        if(!sent && !told) Log("Statistics: %s (tried again in an hour).",error.c_str());
+    }
+}
+
+void StatsJson(web::Json& j, const Options& o) {
+    std::string report=StatsReport(o);
+    std::lock_guard<std::mutex> hold(StatsStateLock);
+    j.Set("share",o.statsShare).Set("asked",!o.statsShare.empty()).Set("on",!o.statsUrl.empty()).Set("url",o.statsUrl);
+    j.Key("report").Raw(report);
+    j.Set("last",StatsNow.last).Set("lastOk",StatsNow.lastOk).Set("error",StatsNow.error);
+    j.Key("here").Open('{').Set("streamed",stats::Streamed()).Set("gameStarts",stats::Starts()).Set("since",stats::Since()).Close('}');
+}
+
+// The dashboard's Statistics: GET /api/stats (what's sent and what's kept
+// here), GET /api/stats/everyone (the Worker's totals, kept 10 minutes) and
+// POST /api/stats {share: true or false}.
+void StatsApi(const std::string& method, const std::string& what, const web::Value& v, web::Reply& out) {
+    Options o=Current();
+    if(method=="GET" && what=="everyone") {
+        if(o.statsUrl.empty()) { out.Error(400,"This NetDisc360 has no statistics address."); return; }
+        std::string body, error;
+        {
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            if(Now()-StatsNow.everyoneAt<600) body=StatsNow.everyone;
+        }
+        if(body.empty()) {
+            if(!stats::Everyone(o.statsUrl,body,error)) { out.Error(502,error); return; }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.everyone=body; StatsNow.everyoneAt=Now();
+        }
+        out.body=body;
+        return;
+    }
+    if(method=="POST" && what.empty()) {
+        bool share=false;
+        if(!Bool(v,"share",share)) { out.Error(400,"Send share: true or false."); return; }
+        if(o.configPath.empty()) { out.Error(400,"The settings aren't kept in a file (start NetDisc360 with --config), so the choice couldn't be kept."); return; }
+        std::string dropped;
+        {
+            std::lock_guard<std::mutex> hold(SettingsLock);
+            if(share) {
+                if(Settings.statsId.empty()) Settings.statsId=stats::NewInstall();
+                Settings.statsShare="yes";
+            } else {
+                dropped=Settings.statsId;
+                Settings.statsShare="no"; Settings.statsId.clear();
+            }
+        }
+        Save();
+        if(share && o.statsShare!="yes") {
+            Log("Statistics: you chose to share anonymous statistics (Settings, Statistics shows what is sent).");
+            StatsAsked=true;
+        } else if(!share && o.statsShare!="no") {
+            Log("Statistics: you chose not to share anonymous statistics; nothing is sent.");
+            // What this install sent before is taken out of everyone's totals.
+            if(!dropped.empty() && !o.statsUrl.empty()) {
+                std::string url=o.statsUrl;
+                std::thread([url,dropped]() {
+                    std::string error;
+                    if(!stats::Forget(url,dropped,error)) Log("Statistics: this install's numbers couldn't be removed: %s",error.c_str());
+                }).detach();
+            }
+            std::lock_guard<std::mutex> hold(StatsStateLock);
+            StatsNow.last=StatsNow.lastOk=0; StatsNow.error.clear();
+        }
+    } else if(!(method=="GET" && what.empty())) { out.Error(404,"Not here."); return; }
+    web::Json j;
+    j.Open('{').Set("ok",true);
+    StatsJson(j,Current());
     j.Close('}');
     out.body=j.Text();
 }
@@ -7551,7 +8803,7 @@ std::mutex CopyLock;  // Guards the fields of each ContentCopy that change while
 std::vector<std::shared_ptr<ContentCopy> > Copies;  // The queued, running and latest finished ones, oldest first.
 std::set<DWORD> CopyWorkers;  // Consoles whose queue runs now.
 int NextCopyId=1;
-void WaitForPush(DWORD address);
+bool WaitForPush(DWORD address);
 
 std::string SizeText(U64 n) {
     char text[32];
@@ -7645,9 +8897,10 @@ long long RemoteSize(FtpClient& ftp, const std::string& path) {
     return -1;
 }
 
-// Opens the console's FTP for a job, after a push that started first.
+// Opens the console's FTP for a job, after a push or save session that
+// started first: never beside one (see PushMark).
 bool OpenFor(ContentCopy& c, FtpClient& ftp, const Console* console) {
-    WaitForPush(c.address);
+    if(!WaitForPush(c.address)) { EndCopy(c,console,"failed","Its game folders or saves are still being written. Try again in a minute."); return false; }
     if(ftp.Open()) return true;
     EndCopy(c,console,"failed",std::string(ftp.Error())+". Start Aurora on the console and try again.");
     return false;
@@ -7783,6 +9036,15 @@ void MarkInstalled(DWORD address, DWORD titleId, int disc, const std::string& pa
     list.push_back(game);
 }
 
+// Whether Data<part> at remote on the console, there at its full size, is
+// the one god makes: its master hash block (its first 4 KB, which hashes the
+// rest) is the same. Another package of the disc (iso2god's has the same
+// name, its parts the same sizes) is sent again, never mixed with this one.
+bool SamePartThere(FtpClient& ftp, GodPackage& god, int part, const std::string& remote) {
+    std::vector<unsigned char> there, made(4096);
+    return ftp.RetrieveHead(remote.c_str(),there,made.size()) && there.size()==made.size() && god.Part(part,0,made.data(),DWORD(made.size())) && there==made;
+}
+
 void CopyGame(std::shared_ptr<ContentCopy> job, IsoFile disc) {
     ContentCopy& c=*job;
     Options o=Current();
@@ -7794,7 +9056,8 @@ void CopyGame(std::shared_ptr<ContentCopy> job, IsoFile disc) {
     { std::lock_guard<std::mutex> hold(CopyLock); c.phase="prepare"; }
     // Named and with its icon in the Xbox home as a tile's package is (see GodArtFor).
     std::string title=c.game;
-    if(disc.titleId) { GodArt art=GodArtFor(o,disc.titleId,disc.name); title=art.name; god.SetIcon(art.icon); }
+    std::vector<unsigned char> icon;
+    if(disc.titleId) { GodArt art=GodArtFor(o,disc.titleId,disc.name); title=art.name; icon=art.icon; god.SetIcon(icon); }
     bool made=god.Make(reader,title,[&](U64 done, U64 total) {
         std::lock_guard<std::mutex> hold(CopyLock);
         c.done=done; c.total=total;
@@ -7820,9 +9083,26 @@ void CopyGame(std::shared_ptr<ContentCopy> job, IsoFile disc) {
     if(!OpenFor(c,ftp,console)) return;
     // Content\0000000000000000\<Title ID>\00007000\<Media ID>.data, a folder at a time.
     if(!MakeFolders(ftp,data+"/",strlen(ContentRoot)-1,error)) { EndCopy(c,console,"failed",error); return; }
-    // A whole package there already: nothing to send.
+    // A whole package there already: nothing to send. One copied before its
+    // icon could be found gets it now, in its header alone (see RepairGodIcons).
     if(RemoteSize(ftp,header)==(long long)god.Header().size()) {
         Log("Xbox %s: %s is there already.",c.console.c_str(),header.c_str());
+        std::vector<unsigned char> there, original;
+        if(!icon.empty() && ftp.Retrieve(header.c_str(),original,god.Header().size())) there=original;
+        if(!there.empty() && GodHeaderPutIcon(there,icon)) {
+            std::string why, saved;
+            bool lost=false;
+            if(StoreGodHeader(ftp,o,c.console,header,there,original,true,why,lost,saved)) {
+                Log("Xbox %s: put %s's icon in %s, which had none, so the Xbox home shows it.",c.console.c_str(),c.game.c_str(),header.c_str());
+                if(console) XboxEvent(*console,EventGood,c.game+"'s icon is back on the Xbox home");
+            } else {
+                Log("Xbox %s: couldn't put %s's icon in %s: %s%s",c.console.c_str(),c.game.c_str(),header.c_str(),why.c_str(),
+                    lost ? "; nor could the header be put back as it was" : " (it's as it was)");
+                // Cut short: the copy isn't done, and doing it again sends the header.
+                if(lost) { ftp.Close(); EndCopy(c,console,"failed",GodHeaderLost(c.game,original,true,saved,header)+" (sending its icon stopped: "+why+")."); return; }
+                ForgetGodIcon(c.console,header);  // Its next push tries again (RepairGodIcons).
+            }
+        }
         { std::lock_guard<std::mutex> hold(CopyLock); c.done=c.total; c.skipped=c.files; c.file=c.files; }
         ftp.Close();
         EndCopy(c,console,"done","");
@@ -7839,7 +9119,7 @@ void CopyGame(std::shared_ptr<ContentCopy> job, IsoFile disc) {
         { std::lock_guard<std::mutex> hold(CopyLock); c.file=part+1; c.current=last ? god.Name() : name; }
         if(c.stop) { EndCopy(c,console,"stopped",""); return; }
         std::map<std::string,U64>::const_iterator old=last ? sizes.end() : sizes.find(ToLowerAscii(name));
-        if(old!=sizes.end() && old->second==size) {
+        if(old!=sizes.end() && old->second==size && SamePartThere(ftp,god,part,remote)) {
             std::lock_guard<std::mutex> hold(CopyLock);
             c.done+=size; ++c.skipped;
             continue;
@@ -7870,6 +9150,7 @@ void CopyGame(std::shared_ptr<ContentCopy> job, IsoFile disc) {
     else Log("Xbox %s: Aurora didn't start a scan of %s: %s",c.console.c_str(),folder.c_str(),reply.empty() ? ftp.Error() : reply.c_str());
     ftp.Close();
     MarkInstalled(c.address,disc.titleId,disc.disc,header,true);
+    ForgetGodIcon(c.console,header);  // A new header: looked at again (RepairGodIcons).
     EndCopy(c,console,"done","");
 }
 
@@ -8076,7 +9357,10 @@ bool StartCopy(const web::Value& body, std::string& error) {
     return true;
 }
 
-std::set<DWORD> Writing;  // Consoles whose push thread writes now (CopyLock).
+// Consoles written to now, once for each push or save session writing there
+// (CopyLock): their marks overlap (a push marks every second), so the last
+// one to end lets a copy go.
+std::multiset<DWORD> Writing;
 
 PushMark::PushMark(DWORD at) : address(at), marked(false) {
     std::lock_guard<std::mutex> hold(CopyLock);
@@ -8087,15 +9371,18 @@ PushMark::PushMark(DWORD at) : address(at), marked(false) {
 PushMark::~PushMark() {
     if(!marked) return;
     std::lock_guard<std::mutex> hold(CopyLock);
-    Writing.erase(address);
+    std::multiset<DWORD>::iterator one=Writing.find(address);
+    if(one!=Writing.end()) Writing.erase(one);
 }
 
-// Before a copy's first write: lets a push that started before it finish.
-void WaitForPush(DWORD address) {
+// Before a copy's first write: lets a push or save session that started
+// before it finish. False if one still writes after two minutes.
+bool WaitForPush(DWORD address) {
     for(int i=0;i<1200;++i) {
-        { std::lock_guard<std::mutex> hold(CopyLock); if(!Writing.count(address)) return; }
+        { std::lock_guard<std::mutex> hold(CopyLock); if(!Writing.count(address)) return true; }
         Sleep(100);
     }
+    return false;
 }
 
 // Stops the job id (one waiting is taken out of the queue), or with no id
@@ -8273,12 +9560,16 @@ bool StartRemove(const web::Value& body, std::string& error) {
 // manager, a console's updates can be switched: one moved aside, or one in
 // Aurora's own store (Data\TitleUpdates, only read), is made the one it
 // uses, or the game's updates are all moved aside. Only the PC goes online.
+// XboxUnity's list of a game's updates, as last got (fetchedAt), and why
+// asking again last failed (failedAt; error), which leaves the list as it
+// was. By the clock (time()), as the list kept on disk is from days ago.
 struct TuTitle {
     std::vector<tu::Offer> offers;
-    double fetchedAt;  // Now(); 0: never.
+    long long fetchedAt, failedAt;  // time(); 0: never.
     std::string error;
-    TuTitle() : fetchedAt(0) {}
+    TuTitle() : fetchedAt(0), failedAt(0) {}
 };
+double TuAge(long long at) { return double((long long)time(NULL)-at); }
 // An update file on a console.
 struct TuFile {
     std::string path, name;  // FTP path, and its name.
@@ -8309,10 +9600,17 @@ std::map<DWORD,ConsoleTus> TuConsoles;   // By console address.
 struct TuScanState { bool running; int done, total, found; long long startedAt, endedAt; TuScanState() : running(false), done(0), total(0), found(0), startedAt(0), endedAt(0) {} } TuScan;
 
 const char TuBackupFolder[] = "Title updates";
-const double TuFresh = 6*3600;  // How long XboxUnity's list for a game is used before it's asked again.
+// How long XboxUnity's list for a game is used before it's asked again: a
+// week for the dashboard's views and Install, as XboxUnity has its outages
+// (TuAutoLoop gets it again each day by itself); 6 h for the scan of the
+// whole library. Once a list was got, it stays in use while XboxUnity can't
+// be asked (see LookupTus). A list that couldn't be got isn't asked again
+// for TuFailWait, but for Try again.
+const double TuFresh = 7*24*3600, TuScanFresh = 6*3600, TuFailWait = 600;
 // TuAutoLoop: each game looked up on XboxUnity and each console checked
-// again after a day; a look-up or check that failed is tried again after an hour.
-const double TuAutoEvery = 24*3600, TuAutoRetry = 3600;
+// again after a day; a look-up or check that failed is tried again after an
+// hour (Options::tuAutoRetry).
+const double TuAutoEvery = 24*3600;
 // XboxUnity's latest answer for a game, kept next to its downloads
 // (TitleUpdates\<Title ID>\xboxunity.json) so a restart doesn't ask again:
 // the time it was asked (time()) on the first line, then the answer.
@@ -8365,25 +9663,47 @@ void TuInfoFromDisk(const Options& o, DWORD titleId) {
     std::vector<tu::Offer> offers;
     if(at<=0 || !tu::ParseInfo(text.substr(line+1),offers,error)) return;
     TuTitle& t=TuInfo[titleId];
-    t.offers=offers; t.error.clear();
-    t.fetchedAt=std::max(1e-3,Now()-double(std::max(0LL,(long long)time(NULL)-at)));
+    t.offers=offers;
+    t.fetchedAt=at;
     ++TuVersion;
 }
 
-// XboxUnity's updates for titleId, asked again when older than TuFresh (or refresh).
-bool LookupTus(DWORD titleId, bool refresh, std::vector<tu::Offer>& offers, std::string& error) {
+// Why asking XboxUnity failed, with what still works when it's XboxUnity's
+// trouble (not this computer's network): updates on this PC need no XboxUnity.
+std::string TuTrouble(const std::string& error, tu::Failure failure) {
+    return failure==tu::Offline ? error : error+" Updates already on this PC still install; try again later.";
+}
+
+// Roughly how long, for the log: "5 min", "3 h", "2 days".
+std::string AgeText(double seconds) {
+    if(seconds<3600) return Count(int(seconds/60),"min","min");
+    if(seconds<2*86400) return Count(int(seconds/3600),"h","h");
+    return Count(int(seconds/86400),"day","days");
+}
+
+// XboxUnity's updates for titleId, asked again when older than fresh (or
+// refresh). When XboxUnity can't be asked, the list got before (any age, as
+// kept on disk) is the answer, so its updates still install; error is only
+// for a game with no list yet. A good list is never replaced by an error.
+// failed, if given, says why XboxUnity couldn't be asked (tu::Fine if it was, or wasn't asked).
+bool LookupTus(DWORD titleId, bool refresh, std::vector<tu::Offer>& offers, std::string& error, double fresh=TuFresh, tu::Failure* failed=NULL) {
     Options o=Current();
     {
         std::lock_guard<std::mutex> hold(TuLock);
         TuInfoFromDisk(o,titleId);
         std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(titleId);
-        if(t!=TuInfo.end() && t->second.fetchedAt && Now()-t->second.fetchedAt<TuFresh && !refresh) {
-            offers=t->second.offers; error=t->second.error;
-            return error.empty();
+        if(t!=TuInfo.end() && !refresh) {
+            const TuTitle& k=t->second;
+            bool failedLately=k.failedAt && TuAge(k.failedAt)<TuFailWait;
+            if(k.fetchedAt && (TuAge(k.fetchedAt)<fresh || failedLately)) { offers=k.offers; error.clear(); return true; }
+            if(failedLately) { error=k.error; return false; }
         }
     }
     std::string body, name;
-    bool ok=tu::Get(tu::InfoUrl(o.xboxUnity,titleId),body,4<<20,name,error) && tu::ParseInfo(body,offers,error);
+    tu::Failure failure=tu::Fine;
+    bool ok=tu::Get(tu::InfoUrl(o.xboxUnity,titleId),body,4<<20,name,error,0,"XboxUnity",&failure);
+    if(ok && !tu::ParseInfo(body,offers,error)) { ok=false; failure=tu::Broken; }
+    if(failed) *failed=ok ? tu::Fine : failure;
     std::string root=TuCacheFolder(o);
     if(ok && !root.empty()) {
         config::MakeFolder(root); config::MakeFolder(root+"/"+Hex8(titleId));
@@ -8391,21 +9711,68 @@ bool LookupTus(DWORD titleId, bool refresh, std::vector<tu::Offer>& offers, std:
     }
     std::lock_guard<std::mutex> hold(TuLock);
     TuTitle& t=TuInfo[titleId];
-    t.fetchedAt=Now();
-    if(ok) { t.offers=offers; t.error.clear(); }
-    else t.error=error;
     ++TuVersion;
-    return ok;
+    if(ok) { t.offers=offers; t.fetchedAt=(long long)time(NULL); t.failedAt=0; t.error.clear(); return true; }
+    t.error=TuTrouble(error,failure); t.failedAt=(long long)time(NULL);
+    if(!t.fetchedAt) { error=t.error; return false; }
+    Log("Couldn't ask XboxUnity for %s's title updates (%s); going by its list from %s ago.",Hex8(titleId).c_str(),error.c_str(),AgeText(TuAge(t.fetchedAt)).c_str());
+    offers=t.offers; error.clear();
+    return true;
 }
+
+// Updates being downloaded now, by XboxUnity's id: one download each, which
+// every console's job that wants it waits for (it shows that one's progress),
+// so consoles getting the same update at once don't each download it.
+struct TuDownload { std::mutex running; U64 done, total; TuDownload() : done(0), total(0) {} };
+std::mutex TuDownloadsLock;
+std::map<std::string,std::shared_ptr<TuDownload> > TuDownloads;
 
 // The update's file on this PC, downloading it from XboxUnity first if it
 // isn't here; checked against XboxUnity's size and checksum when it gives them.
+// got is told the bytes downloaded so far and the whole size (XboxUnity's,
+// while the download doesn't say), also of another job's download it waits for.
 bool FetchTu(const Options& o, DWORD titleId, const tu::Offer& offer, std::string& path, std::string& name, std::string& error,
-             const std::function<void(U64)>& got) {
+             const std::function<void(U64,U64)>& got) {
+    if(TuCached(o,titleId,offer.id,path,name)) return true;
+    std::shared_ptr<TuDownload> download;
+    {
+        std::lock_guard<std::mutex> hold(TuDownloadsLock);
+        std::shared_ptr<TuDownload>& d=TuDownloads[offer.id];
+        if(!d) d.reset(new TuDownload);
+        download=d;
+    }
+    while(!download->running.try_lock()) {
+        U64 done, total;
+        { std::lock_guard<std::mutex> hold(TuDownloadsLock); done=download->done; total=download->total; }
+        if(got) got(done,total ? total : offer.size);
+        Sleep(250);
+    }
+    struct Finish {  // The download is over (or wasn't needed): the next one starts afresh.
+        std::shared_ptr<TuDownload> d; std::string id;
+        ~Finish() {
+            std::lock_guard<std::mutex> hold(TuDownloadsLock);
+            d->done=d->total=0;
+            std::map<std::string,std::shared_ptr<TuDownload> >::iterator f=TuDownloads.find(id);
+            if(f!=TuDownloads.end() && f->second==d) TuDownloads.erase(f);
+            d->running.unlock();
+        }
+    } finish={download,offer.id};
+    // Got by the job that downloaded it while this one waited.
     if(TuCached(o,titleId,offer.id,path,name)) return true;
     std::string data;
-    if(!tu::Get(tu::FileUrl(o.xboxUnity,offer.id),data,size_t(1)<<30,name,error)) return false;
-    if(got) got(data.size());
+    tu::Failure failure=tu::Fine;
+    const tu::Progress progress=[&](size_t done, size_t total) {
+        U64 whole=total ? U64(total) : offer.size;
+        { std::lock_guard<std::mutex> hold(TuDownloadsLock); download->done=done; download->total=whole; }
+        if(got) got(done,whole);
+    };
+    // This update isn't on this PC (else it was found above): unlike a list's
+    // failure (TuTrouble), there's nothing to say of updates that are.
+    if(!tu::Get(tu::FileUrl(o.xboxUnity,offer.id),data,size_t(1)<<30,name,error,tu::DownloadSeconds,"XboxUnity",&failure,&progress)) {
+        if(failure!=tu::Offline) error+=" Try again later.";
+        return false;
+    }
+    if(got) got(data.size(),data.size());
     if(offer.size && !tu::SameSize(data.size(),offer.size)) { error="XboxUnity's file isn't the size it lists ("+std::to_string(data.size())+" bytes, not "+std::to_string(offer.size)+"); try again later."; return false; }
     tu::PackageHeader header;
     bool package=tu::ReadPackageHeader(reinterpret_cast<const unsigned char*>(data.data()),data.size(),header);
@@ -8684,7 +10051,9 @@ std::string TuInAurora(FtpClient& ftp, const Options& o, ContentCopy& c, const C
             }
             if(there) {
                 want.backupPath="Game:\\Data\\TitleUpdates\\"+want.device+"\\"+Hex8(titleId)+"\\"+want.hash+"\\"+on->name;
-                want.livePath="\\Content\\0000000000000000\\"+Hex8(titleId)+"\\000B0000\\";
+                // Where the console reads it (tu::LivePath): a TU_ file in the
+                // Cache, a tu file in the game's 000B0000; Aurora puts it there.
+                want.livePath=on->name.compare(0,3,"TU_") ? "\\Content\\0000000000000000\\"+Hex8(titleId)+"\\000B0000\\" : std::string("\\Cache\\");
             }
         }
     }
@@ -8788,9 +10157,13 @@ void PutTu(std::shared_ptr<ContentCopy> job, DWORD titleId, DWORD mediaId, tu::O
     Options o=Current();
     const Console* console=ConsoleIfKnown(c.address);
     std::string path, name, error;
-    { std::lock_guard<std::mutex> hold(CopyLock); c.phase="download"; c.total=offer.size; }
-    if(!FetchTu(o,titleId,offer,path,name,error,[&](U64 n) { std::lock_guard<std::mutex> hold(CopyLock); c.total=n; c.done=n; })) {
-        EndCopy(c,console,"failed","Couldn't get "+offer.name+" from XboxUnity: "+error); return;
+    { std::lock_guard<std::mutex> hold(CopyLock); c.phase="download"; c.total=offer.size; c.done=0; c.copied=0; c.began=Now(); }
+    if(!FetchTu(o,titleId,offer,path,name,error,[&](U64 done, U64 total) {
+            std::lock_guard<std::mutex> hold(CopyLock);
+            if(total) c.total=total;
+            c.done=c.copied=std::min(done,c.total ? c.total : done);
+        })) {
+        EndCopy(c,console,"failed","Couldn't download "+offer.name+": "+error); return;
     }
     if(c.stop) { EndCopy(c,console,"stopped",""); return; }
     std::string data;
@@ -8827,6 +10200,7 @@ void PutTu(std::shared_ptr<ContentCopy> job, DWORD titleId, DWORD mediaId, tu::O
         }
         Log("Xbox %s: put %s for %s on it, at %s.",c.console.c_str(),c.label.c_str(),c.game.c_str(),remote.c_str());
     }
+    { std::lock_guard<std::mutex> hold(CopyLock); c.phase="aurora"; c.done=c.total; }  // Switched on in Aurora's list next (it may restart).
     RefreshTus(ftp,o,c.address,titleId);
     TuFile put; put.path=remote; put.name=name; put.size=data.size(); put.titleId=titleId;
     tu::PackageHeader header;
@@ -8881,7 +10255,7 @@ void UseTu(std::shared_ptr<ContentCopy> job, DWORD titleId, DWORD mediaId, TuFil
         }
         Log("Xbox %s: copied %s from Aurora's store to %s.",c.console.c_str(),from.path.c_str(),remote.c_str());
     }
-    { std::lock_guard<std::mutex> hold(CopyLock); c.done=c.total; }
+    { std::lock_guard<std::mutex> hold(CopyLock); c.done=c.total; c.phase="aurora"; }
     RefreshTus(ftp,o,c.address,titleId);
     std::string aurora=TuInAurora(ftp,o,c,console,titleId,mediaId,&from,remote,from.where=="aurora" ? &data : NULL);
     { std::lock_guard<std::mutex> hold(CopyLock); c.note=aurora; }
@@ -8995,8 +10369,21 @@ void TitleUpdates(const std::string& name, bool refresh, web::Reply& out) {
     bool looked=LookupTus(g.titleId,refresh,all,error);
     std::vector<tu::Offer> offers=tu::ForMedia(all,g.mediaId);
     Options o=Current();
+    // When the list was got (time()), and why asking XboxUnity since failed,
+    // so the page can say it's going by a list from some days ago.
+    long long checked=0;
+    std::string failed;
+    {
+        std::lock_guard<std::mutex> hold(TuLock);
+        std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(g.titleId);
+        if(t!=TuInfo.end() && t->second.fetchedAt) {
+            checked=t->second.fetchedAt;
+            if(t->second.failedAt>=t->second.fetchedAt) failed=t->second.error;
+        }
+    }
     web::Json j;
     j.Open('{').Set("game",name).Set("titleId",Hex8(g.titleId)).Set("mediaId",Hex8(g.mediaId)).Set("error",looked ? std::string() : error);
+    j.Set("listChecked",checked).Set("listError",failed);
     j.Set("otherDiscs",int(all.size()-offers.size()));
     j.Key("offers").Open('[');
     for(size_t i=0;i<offers.size();++i) TuOfferJson(j,offers[i],g.titleId,o);
@@ -9120,8 +10507,10 @@ bool InstallTitleUpdates(const web::Value& body, std::string& error, int& queued
             if(t==TuInfo.end()) continue;  // Not looked up: the scan does that first.
             offers=tu::ForMedia(t->second.offers,g.mediaId);
         } else {
+            // XboxUnity's list as got before, while XboxUnity is down: an
+            // update on this PC goes straight on, without XboxUnity.
             std::vector<tu::Offer> found;
-            if(!LookupTus(g.titleId,false,found,error)) { error="Couldn't ask XboxUnity: "+error; return false; }
+            if(!LookupTus(g.titleId,false,found,error)) return false;
             offers=tu::ForMedia(found,g.mediaId);
         }
         if(offers.empty()) { if(!everything) { error="XboxUnity has no title update for this disc of "+name+"."; return false; } continue; }
@@ -9167,10 +10556,10 @@ void ScanTitleUpdates() {
     int found=0;
     for(size_t i=0;i<titles.size();++i) {
         bool fresh;
-        { std::lock_guard<std::mutex> hold(TuLock); std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(titles[i]); fresh=t!=TuInfo.end() && t->second.fetchedAt && Now()-t->second.fetchedAt<TuFresh && t->second.error.empty(); }
+        { std::lock_guard<std::mutex> hold(TuLock); std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(titles[i]); fresh=t!=TuInfo.end() && t->second.fetchedAt && TuAge(t->second.fetchedAt)<TuScanFresh; }
         std::vector<tu::Offer> offers;
         std::string error;
-        if(LookupTus(titles[i],false,offers,error) && !offers.empty()) ++found;
+        if(LookupTus(titles[i],false,offers,error,TuScanFresh) && !offers.empty()) ++found;
         { std::lock_guard<std::mutex> hold(TuLock); TuScan.done=int(i+1); TuScan.found=found; }
         if(!fresh) Sleep(1000);  // Gently: XboxUnity is run by volunteers.
     }
@@ -9203,7 +10592,7 @@ bool StartTuScan(std::string& error) {
 // checked when its check is a day old or games came that it wasn't checked
 // for (at most once an hour). Not while a console plays, or has something
 // in its queue, nor in the first two minutes after a game ended.
-bool TuConsoleDue(const Console& c, const ConsoleTus* t, const std::set<DWORD>& titles, long long now) {
+bool TuConsoleDue(const Console& c, const ConsoleTus* t, const std::set<DWORD>& titles, long long now, double retry) {
     if(c.offline || c.ftp!=2 || !c.synced) return false;
     {
         std::lock_guard<std::mutex> hold(ConsoleLock);
@@ -9217,14 +10606,21 @@ bool TuConsoleDue(const Console& c, const ConsoleTus* t, const std::set<DWORD>& 
             if(Copies[i]->address==c.address && (Copies[i]->state=="queued" || Copies[i]->state=="copying")) return false;
     }
     if(!t) return true;
-    if(t->autoAt && now-t->autoAt<(long long)TuAutoRetry) return false;
+    if(t->autoAt && now-t->autoAt<(long long)retry) return false;
     if(!t->checkedAt || now-t->checkedAt>=(long long)TuAutoEvery) return true;
     for(std::set<DWORD>::const_iterator i=titles.begin();i!=titles.end();++i) if(!t->titles.count(*i)) return true;
     return false;
 }
 
+// While XboxUnity is down (it answers with errors, or not in time), a pass
+// stops at the first game it couldn't be asked for, and the rest wait for
+// the next try an hour later: one wait and one line in the log an hour, not
+// one for each game. That try starts after the game the pass stopped at, so
+// a game XboxUnity fails for by itself doesn't keep the others from theirs.
 void TuAutoLoop() {
     std::set<DWORD> loaded;  // Titles whose kept answer was looked for.
+    double unityDownUntil=0;  // Now(): XboxUnity isn't asked by this loop until then.
+    DWORD stoppedAt=0;        // The Title ID the last pass stopped at.
     for(;;Sleep(1000)) {
         bool scanned;
         { std::lock_guard<std::mutex> hold(GamesListLock); scanned=GamesScanned; }
@@ -9236,20 +10632,28 @@ void TuAutoLoop() {
             for(std::set<DWORD>::const_iterator i=titles.begin();i!=titles.end();++i) if(loaded.insert(*i).second) TuInfoFromDisk(o,*i);
         }
         if(!o.tuAuto || Now()-StartedAt<o.tuAutoDelay) continue;
-        for(std::set<DWORD>::const_iterator i=titles.begin();i!=titles.end();++i) {
+        // From the game after the one the last pass stopped at, round to it.
+        std::vector<DWORD> order(titles.upper_bound(stoppedAt),titles.end());
+        order.insert(order.end(),titles.begin(),titles.upper_bound(stoppedAt));
+        for(size_t i=0;i<order.size() && Now()>=unityDownUntil;++i) {
+            DWORD titleId=order[i];
             bool due;
             {
                 std::lock_guard<std::mutex> hold(TuLock);
                 if(TuScan.running) break;  // The scan asks for them.
-                std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(*i);
-                due=t==TuInfo.end() || !t->second.fetchedAt || Now()-t->second.fetchedAt>=(t->second.error.empty() ? TuAutoEvery : TuAutoRetry);
+                // A day after the list was got, or an hour after asking failed.
+                std::map<DWORD,TuTitle>::const_iterator t=TuInfo.find(titleId);
+                due=t==TuInfo.end() || (!t->second.fetchedAt && !t->second.failedAt) ||
+                    (t->second.failedAt>=t->second.fetchedAt ? TuAge(t->second.failedAt)>=o.tuAutoRetry : TuAge(t->second.fetchedAt)>=TuAutoEvery);
             }
             if(!due) continue;
             if(!Current().tuAuto) break;
             std::vector<tu::Offer> offers;
             std::string error;
-            if(!LookupTus(*i,true,offers,error)) Log("Couldn't look up %s's title updates on XboxUnity: %s",Hex8(*i).c_str(),error.c_str());
-            Sleep(1000);  // Gently: XboxUnity is run by volunteers.
+            tu::Failure failure=tu::Fine;
+            if(!LookupTus(titleId,true,offers,error,TuFresh,&failure)) Log("Couldn't look up %s's title updates on XboxUnity: %s",Hex8(titleId).c_str(),error.c_str());
+            if(failure==tu::Slow || failure==tu::ServerError) { unityDownUntil=Now()+o.tuAutoRetry; stoppedAt=titleId; }
+            else Sleep(1000);  // Gently: XboxUnity is run by volunteers.
         }
         long long now=(long long)time(NULL);
         std::vector<Console*> consoles=AllConsoles();
@@ -9258,7 +10662,7 @@ void TuAutoLoop() {
             ConsoleTus t;
             bool known;
             { std::lock_guard<std::mutex> hold(TuLock); std::map<DWORD,ConsoleTus>::const_iterator f=TuConsoles.find(c.address); known=f!=TuConsoles.end(); if(known) t=f->second; }
-            if(!TuConsoleDue(c,known ? &t : NULL,titles,now)) continue;
+            if(!TuConsoleDue(c,known ? &t : NULL,titles,now,o.tuAutoRetry)) continue;
             std::string error;
             { std::lock_guard<std::mutex> hold(TuLock); TuConsoles[c.address].autoAt=now; }
             if(QueueTuCheck(c.address,error,true)) XboxLog(c,"checking its title updates, as it does each day.");
@@ -9375,8 +10779,9 @@ bool StartOn(Console& c, const IsoFile& game, bool preferInstalled, std::string&
     }
     XboxLog(c,"started %s from the dashboard (%s).",WithoutIso(game.name).c_str(),folder.c_str());
     XboxEvent(c,EventPlay,WithoutIso(game.name)+" started from the dashboard");
-    // Its return to Aurora, to look at it again (see FollowLaunch).
+    // Its return to Aurora, to look at it again and back up its saves (see FollowLaunch).
     c.launchLeft=false;
+    { std::lock_guard<std::mutex> hold(ConsoleLock); c.launchedGame=game.name; }
     c.probeAt=(long long)((Now()+FirstProbeSeconds)*1000);
     long long launched=(long long)(Now()*1000);
     c.launchedAt=launched;
@@ -11306,7 +12711,7 @@ std::string PartyText(unsigned long long version, const std::string& address) {
             std::string state;
             {
                 std::lock_guard<std::mutex> hold(ConsoleLock);
-                if(c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(c.Forgotten()) continue;
                 state=c.offline ? "off" : c.connections>0 && !c.mounted.empty() && !c.inAurora ? "game" : c.answers || c.connections>0 ? "aurora" : "off";
             }
             if(ShowsWheel(c.text)) state="wheel";
@@ -13126,7 +14531,7 @@ void SystemLinkList(web::Reply& out) {
             for(size_t i=0;i<consoles.size();++i) {
                 const Console& c=*consoles[i];
                 if(only.empty() ? i!=k : only[k]!=c.text) continue;
-                if(only.empty() && c.hiddenAt!=-2 && c.seenAt<=c.hiddenAt && !c.connections) continue;  // Forgotten.
+                if(only.empty() && c.Forgotten()) continue;
                 std::set<DWORD> has;
                 for(std::map<DWORD,std::vector<std::string> >::const_iterator t=listed.begin();t!=listed.end();++t)
                     for(size_t n=0;n<t->second.size();++n) if(c.tiles.count(t->second[n])) has.insert(t->first);
@@ -13337,6 +14742,11 @@ const char LinkOffDone[] = "link-off.txt";
 const double HealthRestartQuietSeconds = 45;  // Nothing goes to a console while Aurora starts (COD hung once).
 
 bool PluginFileGood() { return !PluginFile.empty() && health::XexBase(PluginFile.data(),PluginFile.size())==health::PluginBase; }
+// The SHA-256 of that NetDisc360.xex, empty if there's none.
+std::string BuiltInPluginSha() {
+    static std::string sha=PluginFile.empty() ? std::string() : web::Sha256Hex(std::string(PluginFile.begin(),PluginFile.end()));
+    return sha;
+}
 
 // A DashLaunch path for an FTP one: /Usb0/NetDisc360.xex is Usb:\NetDisc360.xex,
 // /Hdd1/Plugins/NetDisc360.xex Hdd:\Plugins\NetDisc360.xex (see FtpPath).
@@ -13514,8 +14924,11 @@ void HealthOf(DWORD address, web::Json& j) {
         std::vector<unsigned char> data;
         bool found=ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),data,16<<20);
         DWORD base=found ? health::XexBase(data.data(),data.size()) : 0;
+        std::string sha=found ? web::Sha256Hex(std::string(data.begin(),data.end())) : std::string();
+        bool compare=ownDrive && found && base==health::PluginBase && PluginFileGood();
         j.Set("found",found);
-        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",web::Sha256Hex(std::string(data.begin(),data.end())));
+        if(found) j.Set("base",Hex8(base)).Set("size",(long long)data.size()).Set("sha256",sha);
+        if(compare) j.Set("serverSha256",BuiltInPluginSha()).Set("sameAsServer",sha==BuiltInPluginSha());
         std::string from, server=found ? PluginServerOnConsole(ftp,folder,from) : std::string();
         // This computer: one of its addresses, or the one the console reaches it at.
         char reached[16]; AddressText(ftp.LocalAddress(),reached,sizeof(reached));
@@ -13527,6 +14940,7 @@ void HealthOf(DWORD address, web::Json& j) {
         if(!found) add("plugin-missing","bad",PluginFileGood() ? "plugin-put" : NULL);
         else if(base!=health::PluginBase) add("plugin-base","bad",PluginFileGood() ? "plugin-put" : NULL);
         else add("plugin-base","good",NULL);
+        if(compare && sha!=BuiltInPluginSha()) add("plugin-different","warn","plugin-update");
         if(xbdm) add(m ? "loaded" : "not-loaded",m ? "good" : "bad",NULL);
         if(found) add(here ? "server" : "server-other",here ? "good" : ownDrive && !(netiso && netiso->first<drive->first) ? "bad" : "warn",here ? NULL : "server");
     }
@@ -13614,8 +15028,8 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     DWORD address;
     if(!Text(body,"address",text) || (address=inet_addr(text.c_str()))==INADDR_NONE || !address) { error="Send the console's IPv4 address, like 192.168.1.30."; return false; }
     Text(body,"fix",fix);
-    static const char* const fixes[]={"plugin-add","plugin-put","server","netiso-off","link-off"};
-    if(std::find_if(fixes,fixes+5,[&](const char* f) { return fix==f; })==fixes+5) { error="Send fix plugin-add, plugin-put, server, netiso-off or link-off."; return false; }
+    static const std::set<std::string> fixes={"plugin-add","plugin-put","plugin-update","server","netiso-off","link-off"};
+    if(!fixes.count(fix)) { error="Send fix plugin-add, plugin-put, plugin-update, server, netiso-off or link-off."; return false; }
     Options o=Current();
     Console* known=ConsoleIfKnown(address);
     if(known) {
@@ -13646,7 +15060,7 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
     std::string kept;
     auto readIni=[&]() -> bool { if(!ftp.Retrieve(ini.path.c_str(),iniData,256<<10)) { error=std::string("Couldn't read ")+ini.path+": "+ftp.Error(); return false; } return true; };
     auto keep=[&](const std::string& path, const std::vector<unsigned char>& data) -> bool {
-        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text,path.c_str(),config::FromUtf8(kept).c_str()); return true; }
+        if(KeepCopy(ftp,address,path,data,kept)) { Log("Xbox %s: kept a copy of %s in %s before the Health page's fix.",text.c_str(),path.c_str(),config::FromUtf8(kept).c_str()); return true; }
         error="Couldn't keep a copy of "+path+" first, so it wasn't changed.";
         return false;
     };
@@ -13688,13 +15102,31 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(!StoreChecked(ftp,ini.path,health::SetPlugin(std::string(iniData.begin(),iniData.end()),free,line))) { error="Couldn't write "+ini.path+": "+ftp.Error(); return false; }
         note=(put ? "Put NetDisc360.xex in "+line+" and added" : "Added "+line)+" to launch.ini as plugin "+std::to_string(free)+", and "+server+" names this computer ("+here+")."+restart;
     }
-    else if(fix=="plugin-put") {
+    else if(fix=="plugin-put" || fix=="plugin-update") {
         if(!drive) { error="launch.ini loads no NetDisc360.xex."; return false; }
         if(!PluginFileGood()) { error="This server has no NetDisc360.xex built in to put there. Get it from NetDisc360's release on GitHub."; return false; }
         std::string path=FtpPath(drive->second);
-        if(ListedFile(ftp,path,listings) && ftp.Retrieve(path.c_str(),old,16<<20) && !keep(path,old)) return false;
+        // The console or the server may have changed since Health checked it.
+        // Only replace the exact pair of files the user confirmed.
+        if(fix=="plugin-update" || ListedFile(ftp,path,listings)) {
+            if(!ftp.Retrieve(path.c_str(),old,16<<20)) { error="Couldn't read "+path+" for backup. Check the console again."; return false; }
+            if(fix=="plugin-update") {
+                std::string before, after;
+                if(!Text(body,"sha256",before) || !Text(body,"serverSha256",after) ||
+                   before!=web::Sha256Hex(std::string(old.begin(),old.end())) || after!=BuiltInPluginSha() ||
+                   before==after || Lower(path.substr(path.rfind('/')+1)).find("netdisc360")==std::string::npos) {
+                    error="The plugin changed. Check the console again before updating.";
+                    return false;
+                }
+            }
+            if(!keep(path,old)) return false;
+        }
         EnsureFolder(ftp,path.substr(0,path.rfind('/')));
-        if(!StoreBytes(ftp,path,PluginFile)) { error="Couldn't write "+path+": "+ftp.Error(); return false; }
+        if(!StoreBytes(ftp,path,PluginFile)) {
+            error="Couldn't write and verify "+path+".";
+            if(!old.empty()) error+=StoreBytes(ftp,path,old) ? " Restored the previous plugin." : " Restore the backup at "+kept+" before restarting the Xbox.";
+            return false;
+        }
         note="Put this server's NetDisc360.xex (at 0x91C00000) in "+drive->second+"."+restart;
     }
     else if(fix=="server") {
@@ -13723,17 +15155,17 @@ bool HealthFix(const web::Value& body, std::string& note, std::string& error) {
         if(ListedFile(ftp,done,listings)) ftp.Delete(done.c_str());
         for(size_t at=1;(at=std::string(LinkOffScriptPath).find('/',at))!=std::string::npos;++at) EnsureFolder(ftp,o.aurora+std::string(LinkOffScriptPath).substr(0,at));
         if(!StoreChecked(ftp,script,LinkOffScript(done))) { error="Couldn't write "+script+": "+ftp.Error(); return false; }
-        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text,script.c_str());
+        Log("Xbox %s: wrote %s, so Aurora turns LiNK off as it starts.",text.c_str(),script.c_str());
         ftp.Close();
         AuroraWeb aurora(address,o.auroraWebPort,o.auroraWebUser,o.auroraWebPassword,5);
         if(o.restartAurora && aurora.RestartAurora()) {
             { std::lock_guard<std::mutex> hold(HealthLock); HealthRestartedAt[address]=(long long)(Now()*1000); }
-            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text);
+            Log("Xbox %s: restarted Aurora so it turns LiNK off.",text.c_str());
             note="Aurora restarts now and turns LiNK off as it starts. Then restart the Xbox, so Nova starts without it.";
         } else note="Aurora turns LiNK off the next time it starts. Restart Aurora, then the Xbox, so Nova starts without it.";
         return true;
     }
-    Log("Xbox %s: %s",text,note.c_str());
+    Log("Xbox %s: %s",text.c_str(),note.c_str());
     return true;
 }
 
@@ -13984,9 +15416,12 @@ void Api(const web::Request& r, web::Reply& out) {
         std::string name;
         Text(body,"name",name);
         Options o=Current();
-        if(SavesFolder(o).empty() || !saves::Named(name) || !config::RemoveFile(SavePath(o,name))) out.Error(404,"That save backup isn't there any more.");
+        std::string needed=ConflictNeeds(name);
+        if(!needed.empty()) out.Error(400,needed);
+        else if(SavesFolder(o).empty() || !saves::Named(name) || !config::RemoveFile(SavePath(o,name))) out.Error(404,"That save backup isn't there any more.");
         else { Log("Deleted the save backup %s.",name.c_str()); out.body="{\"ok\":true}"; }
     } else if(r.method=="POST" && !r.path.compare(0,10,"/api/sync/")) SyncApi(r.path.substr(10),body,out);
+    else if(r.path=="/api/stats" || !r.path.compare(0,11,"/api/stats/")) StatsApi(r.method,r.path.size()>11 ? r.path.substr(11) : std::string(),body,out);
     else if(r.method=="GET" && r.path=="/api/update") UpdateInfo(out);
     else if(r.method=="POST" && r.path=="/api/update/check") {
         if(!ChecksUpdates(Current())) out.Error(400,"The dashboard checks for updates itself here.");
@@ -14011,12 +15446,13 @@ void Api(const web::Request& r, web::Reply& out) {
         std::string address;
         Text(body,"address",address);
         {
-            std::lock_guard<std::mutex> hold(SettingsLock);
-            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
-        }
-        {
             std::lock_guard<std::mutex> hold(ConsoleLock);
-            for(size_t i=0;i<Consoles.size();++i) if(address==Consoles[i]->text) Consoles[i]->hiddenAt=Consoles[i]->seenAt;
+            std::lock_guard<std::mutex> settings(SettingsLock);
+            for(size_t i=0;i<Known.size();++i) if(Known[i].address==address) Known.erase(Known.begin()+long(i--));
+            for(auto c:Consoles) if(address==c->text) {
+                c->hiddenAt=c->seenAt;
+                if(!c->connections) { c->identity=consoleid::Identity(); c->nameAt=0; }
+            }
         }
         Save();
         out.body="{\"ok\":true}";
@@ -14135,7 +15571,7 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         const std::string& a=args[i];
         bool hasValue=i+1<args.size();
         if(fromFile && (a=="-h" || a=="--help" || a=="/?" || a=="--push-once" || a=="--config" || a=="--releases" ||
-                        a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
+                        a=="--stats-url" || a=="--web-bind" || a=="--launcher" || a=="--boot")) return false;
         if(a=="-h" || a=="--help" || a=="/?") { Usage(); exit(0); }
         else if(a=="-r" || a=="-b") {}
         else if(a=="-v") o.verbose=true;
@@ -14163,6 +15599,10 @@ bool ParseArguments(const std::vector<std::string>& args, Options& o, bool fromF
         else if(hasValue && a=="--xbdm-port") o.xbdmPort=atoi(args[++i].c_str());
         else if(hasValue && a=="--name-port") o.namePort=atoi(args[++i].c_str());  // For the tests.
         else if(hasValue && a=="--xboxunity") o.xboxUnity=args[++i];
+        else if(hasValue && a=="--stats-url") o.statsUrl=args[++i];  // For the tests ("" for none).
+        else if(hasValue && a=="--stats-delay") StatsDelay=std::max(0.0,atof(args[++i].c_str()));  // For the tests.
+        else if(hasValue && a=="--xbox-images") o.xboxImages=args[++i];
+        else if(hasValue && a=="--lookup-seconds") tu::LookupSeconds=std::max(1,atoi(args[++i].c_str()));  // For the tests.
         else if(hasValue && a=="--port") o.port=atoi(args[++i].c_str());
         else if(hasValue && a=="--ftp-port") o.ftpPort=atoi(args[++i].c_str());
         else if(hasValue && a=="--launcher") o.launcherPath=args[++i];
@@ -14228,6 +15668,13 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
     // Without a settings file nothing the wizard sets would be kept.
     if(o.configPath.empty()) o.wizardDone=true;
     if(o.folders.empty() && o.configPath.empty()) o.folders.push_back(".");
+    // Docker's NETDISC_STATS=yes or no answers the statistics question
+    // before it's asked; a choice made on the dashboard wins after that.
+    if(const char* share=getenv("NETDISC_STATS")) {
+        if(o.statsShare.empty() && (!strcmp(share,"yes") || !strcmp(share,"no"))) o.statsShare=share;
+    }
+    if(o.statsShare=="yes" && o.statsId.empty()) o.statsId=stats::NewInstall();
+    stats::Open(o.configPath.empty() ? std::string() : config::FolderOf(o.configPath)+"stats.ini");
     if(const char* password=getenv("NETDISC_WEB_PASSWORD")) {
         if(*password) { web::SetPasswordHash(web::HashPassword(password)); PasswordFixed=true; }
     }
@@ -14290,6 +15737,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
     LoadLastPlays(o.configPath);
     LoadOtherPlays(o);
     LoadConflicts(o);
+    LoadFollowed(o);
     std::string where;
     for(size_t i=0;i<o.folders.size();++i) where+=(i ? ", " : "")+o.folders[i];
     std::vector<IsoFile> isos=Isos();
@@ -14354,6 +15802,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 #endif
     std::thread(BackupLoop).detach();
     std::thread(SyncLoop).detach();
+    std::thread(StatsLoop).detach();
     std::thread(SaveLoop).detach();
     std::thread(UpdateLoop).detach();
     std::thread(TuAutoLoop).detach();
@@ -14363,6 +15812,7 @@ int RunServer(const std::vector<std::string>& args, const std::string& configPat
 
 void ServerStopping() {
     Options o=Current();
+    stats::Keep();
     std::vector<Console*> consoles=AllConsoles();
     for(size_t i=0;i<consoles.size();++i) PlayEnded(*consoles[i]);
     std::shared_ptr<std::atomic<int> > left(new std::atomic<int>(0));

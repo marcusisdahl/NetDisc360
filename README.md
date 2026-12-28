@@ -11,10 +11,11 @@
 
 <p align="center">
   <a href="https://github.com/marcusisdahl/NetDisc360/releases/latest"><img alt="Download the latest release" src="https://img.shields.io/github/v/release/marcusisdahl/NetDisc360?label=download&color=3ED9BC"></a>
+  <a href="https://github.com/marcusisdahl/NetDisc360/releases"><img alt="Downloads of all releases" src="https://img.shields.io/github/downloads/marcusisdahl/NetDisc360/total?label=downloads&color=3ED9BC"></a>
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Tests" src="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/marcusisdahl/NetDisc360/actions/workflows/ci.yml?query=branch%3Adev"><img alt="Tests on the dev branch" src="https://img.shields.io/github/actions/workflow/status/marcusisdahl/NetDisc360/ci.yml?branch=dev&label=dev"></a>
   <a href="#docker"><img alt="Runs on Windows or Docker" src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20Docker-73B8FF"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+  <a href="#-license"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/license-GPL--3.0-lightgrey"></a>
 </p>
 
 <p align="center">
@@ -77,20 +78,20 @@ Keep your games on your PC or NAS and play them on your Xbox 360 just like insta
 
 You need a modded Xbox 360 with DashLaunch and Aurora, and a Windows PC or a NAS with your games on the same network. [What you need](#what-you-need) links to each of them.
 
-1. Download `NetDisc360.exe` and `NetDisc360.xex` from the [Releases](../../releases) page.
-2. Copy `NetDisc360.xex` to your USB drive, add a text file `NetDisc360.ini` next to it with the line `server=` and your PC's IP address (for example `server=192.168.1.20`), and load the plugin in `launch.ini`:
+1. From the [latest release](../../releases/latest), download **`NetDisc360.exe`** for the PC and **`NetDisc360-<version>.7z`** for the console. (On Linux or a NAS, skip the exe and use [Docker](#quick-install-with-docker-compose).)
+2. Unpack the 7z onto the root of your USB drive. It holds `NetDisc360.xex` (the plugin), `NetDisc360.ini`, a readme and the license. Open `NetDisc360.ini` in Notepad and change `server=192.168.1.1` to your PC's IP address.
+3. Add the plugin to DashLaunch's `launch.ini` on the same drive:
 
    ```ini
    [Plugins]
    plugin1 = Usb:\NetDisc360.xex
    ```
 
-3. In Aurora's settings, turn on the FTP server and add the scan path `Hdd1:\NetDisc360\Games` with depth 1.
-4. On the PC, start `NetDisc360.exe` and add your game folders on the dashboard that opens in your browser. On Linux or a NAS, run it with Docker Compose instead: get `docker-compose.yml` and `.env.example`, rename `.env.example` to `.env` and fill it in (see [Quick install with Docker Compose](#quick-install-with-docker-compose)), run `docker compose up -d` and open `http://<its address>:8360`.
+4. In Aurora's settings, turn on the FTP server and add the scan path `Hdd1:\NetDisc360\Games` with depth 1.
+5. On the PC, start `NetDisc360.exe` and add your game folders on the dashboard that opens in your browser.
+6. Reboot the console. Within a minute or two your games show up in Aurora's game list. Pick one and play.
 
-5. Reboot the console. Within a minute or two your games show up in Aurora's game list. Pick one and play.
-
-[Install](#install) goes through each step in detail, and [Docker](#docker) has every setting. To load games as fast as your network allows, see [Speed](#speed).
+[Install](#install) goes through each step in detail, and [Docker](#docker) has every setting. For a step-by-step guide for your kind of computer (Docker Compose on Linux or Proxmox, a NAS, Windows, Docker Desktop on a Mac), see [docs/install.md](docs/install.md). To load games as fast as your network allows, see [Speed](#speed).
 
 ## What you need
 
@@ -100,7 +101,7 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 - **A modded Xbox 360** on the same network as your PC. RGH and JTAG consoles work, and so do stock consoles with [BadUpdate](https://github.com/grimdoomer/Xbox360BadUpdate) or ABadAvatar 1.3 (see ConsoleMods' [BadUpdate guide](https://consolemods.org/wiki/BadUpdate)), with [XeUnshackle](https://github.com/Byrom90/XeUnshackle) or [XeUnshackle-Max](https://github.com/klofi/XeUnshackle-Max). NetDisc360 is developed on ABadAvatar 1.3 with XeUnshackle-Max, which carries on into Aurora by itself after the console starts (auto continue).
 - **[Aurora](https://consolemods.org/wiki/Xbox_360:Aurora)**, the dashboard your games show up in (tested with 0.7b.2), and **[DashLaunch](https://consolemods.org/wiki/Xbox_360:DashLaunch)**, which loads the plugins at boot.
-- **`NetDisc360.xex`** from this project's [Releases](../../releases) page. It makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
+- **`NetDisc360.xex`** and its settings file **`NetDisc360.ini`**, both in the `NetDisc360-<version>.7z` on this project's [Releases](../../releases) page. The plugin makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
 
 **On your PC or NAS**
 
@@ -111,21 +112,23 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 ## Install
 
+**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. 7-Zip also checks the 7z's contents as it unpacks. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you whether the `NetDisc360.xex` on your console is the version that goes with your `NetDisc360.exe`.
+
 ### 1. Set up the console
 
-1. **Copy the plugins to the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
+1. **Unpack `NetDisc360-<version>.7z` onto the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
 
    ```
    Usb:\
      launch.ini
-     NetDisc360.xex
-     NetDisc360.ini      <- you make this one in step 2
+     NetDisc360.xex      <- from the 7z
+     NetDisc360.ini      <- from the 7z, you fill it in in step 2
      NetUsb360.xex       <- optional, see More Xbox 360 homebrew
    ```
 
    On an RGH or JTAG console that keeps its plugins on the hard drive, put them in the same folder there instead (for example `Hdd1:\Plugins`).
 
-2. **Tell the plugin where your PC is.** Make a text file `NetDisc360.ini` next to `NetDisc360.xex` with the line `server=` and your PC's IP address, for example `server=192.168.1.20`. The server's dashboard shows this address, and its setup wizard makes the file for you. Give your PC a fixed address in your router, so it doesn't change.
+2. **Tell the plugin where your PC is.** Open `NetDisc360.ini` in a text editor and change `server=192.168.1.1` to your PC's IP address, for example `server=192.168.1.20`. The server's dashboard shows this address, and its setup wizard can make the file for you too. If you forget, the dashboard's **Health** page can write the right address in for you. Give your PC a fixed address in your router, so it doesn't change.
 
 3. **Load the plugins in DashLaunch.** Open `launch.ini` and set its `[Plugins]` section like this (leave the rest of the file as it is):
 
@@ -226,6 +229,7 @@ services:
       - NETDISC_FTP_USER=${NETDISC_FTP_USER:-xboxftp}        # Aurora's FTP login (Aurora: Settings > FTP)
       - NETDISC_FTP_PASSWORD=${NETDISC_FTP_PASSWORD:-xboxftp}
       - NETDISC_XBOX=${NETDISC_XBOX:-}                       # only these consoles (IPs, commas); empty: all
+      - NETDISC_STATS=${NETDISC_STATS:-}                     # anonymous statistics: yes or no; empty: asked on the dashboard
     volumes:
       - ${NETDISC_CONFIG_DIR:-./config}:/config              # settings, owned by 1000:1000
       - ${NETDISC_GAMES_DIR:?set NETDISC_GAMES_DIR in .env}:/games:ro   # ISOs, extracted games and GOD packages
@@ -366,7 +370,7 @@ Pick the game's tile. The NetDisc360 logo plays for three seconds while the game
 - **Games on more than one disc** get a tile for each disc. When the game asks for another disc (GTA V's install disc asks for the play disc once it has installed), NetDisc360 puts that disc in over the network and the game carries on, as if you had swapped it. A notification says when the game is ready to swap and when the other disc goes in. Every disc of the game has to be in your game folders.
 
 - **Your PC can sleep.** When the server doesn't answer, the launcher wakes the PC with Wake-on-LAN and waits up to 90 seconds for it. Turn on Wake-on-LAN in the PC's BIOS and in its network adapter's settings (Device Manager > the adapter > Power Management: "Allow this device to wake the computer"). NetDisc360 tells each console the PC's MAC address; turn it off, or give another MAC address, under **Settings > Xbox & Aurora**.
-- **Your saves are backed up.** When a console is back in Aurora after a game, NetDisc360 copies that game's saves from every profile on the console's hard drive to the PC, and keeps the newest 10 of each game. **Settings > Backups > Game saves** lists them, downloads them, puts them back on a console, or backs up every game's saves at once.
+- **Your saves are backed up.** When a console is back in Aurora after a game, NetDisc360 copies that game's saves from every profile on the console's hard drive to the PC, and keeps the newest 10 of each game from each console. Games from your game folders count too when they're installed on the console or started in Aurora: their saves are backed up once NetDisc360 sees they changed (it looks every 10 minutes, at the FTP listing only). **Settings > Backups > Game saves** lists them, downloads them, puts them back on a console, or backs up every game's saves at once.
 
 There is no unmount step: the plugin keeps the last game mounted until another one is mounted.
 
@@ -495,7 +499,7 @@ Versions before this one kept everything in `Hdd1:\NetISO`. Now the game folders
 
 Take a laptop along and your game save backups, profile backups and play history come with you. **Settings > Sync** connects NetDisc360 to a small sync service on your own Cloudflare account (a Worker that keeps the files in R2, usually within the free tier), set up once with the steps in [`sync/README.md`](sync/README.md). Each computer connects with the owner key and gets a key of its own. From then on each one syncs when it starts, every 5 minutes and after each save backup, so a save backed up on one computer shows under **Settings > Backups > Game saves** on the others, ready to restore on a console there. Game folders, consoles and passwords stay on each computer, and nothing is ever deleted in the cloud. The sidebar says when the last sync was, and **Settings > Sync** how much the cloud holds.
 
-**Saves follow the profile.** When a console is in Aurora, each profile on it gets that game's newest saves from your save backups, made on any console and synced from any computer. Nothing is lost on the way: if the console's saves are already in a backup (older ones), the newest simply go on; if they are in no backup, they are backed up first. When a profile played on two consoles since they last matched, both are kept and the dashboard asks which to use (**Keep this console's** makes them the newest everywhere, **Use the other's** puts those on this console). Only the saves of profiles that are on the console are touched, and only for games with a save backup. Turn it off under **Settings > Backups > Game saves**.
+**Saves follow the profile.** When a console is in Aurora, each profile on it gets that game's newest saves from your save backups, made on any console and synced from any computer. Nothing is lost on the way: if the console's saves are already in a backup (older ones), the newest simply go on; if they are in no backup, they are backed up first. When a profile's saves on a console differ from its newest from another console (or from an older backup that doesn't say which console made it), both are kept and the dashboard asks which to use (**Keep this console's** makes them the newest everywhere, **Use the other's** puts those on this console). While a game is being copied to a console, its saves wait and go on once the copy is done. Only the saves of profiles that are on the console are touched, and only for games with a save backup. Turn it off under **Settings > Backups > Game saves**.
 
 ## The server in detail
 
@@ -598,7 +602,7 @@ Bonus discs and discs with arcade games, demos or DLC work the same way: each pa
 
 ### Copy to Xbox
 
-**Copy to Xbox** on a game's page puts the whole game on the console's hard drive, so it plays without the server or the network. Like [TinyXbox360BackupManager](https://github.com/jeanmatthieud/TinyXbox360BackupManager), it makes the game a Games on Demand package and sends it to `Hdd1:\Content\0000000000000000\<Title ID>\00007000\` over Aurora's FTP, where Aurora finds GOD games by itself. ISOs, extracted folders and GOD packages all work. The server builds the package while it sends it, so nothing is written on the PC or NAS: it reads the game once for the hashes ("Getting it ready"), then sends the Data files and the header last. Data files already there at full size are skipped, so a stopped copy goes on where it was. The package is made as [iso2god-rs](https://github.com/iliazeus/iso2god-rs) makes one (MIT, `third_party/iso2god`).
+**Copy to Xbox** on a game's page puts the whole game on the console's hard drive, so it plays without the server or the network. Like [TinyXbox360BackupManager](https://github.com/jeanmatthieud/TinyXbox360BackupManager), it makes the game a Games on Demand package and sends it to `Hdd1:\Content\0000000000000000\<Title ID>\00007000\` over Aurora's FTP, where Aurora finds GOD games by itself. ISOs, extracted folders and GOD packages all work. The server builds the package while it sends it, so nothing is written on the PC or NAS: it reads the game once for the hashes ("Getting it ready"), then sends the Data files and the header last. Data files already there at full size are skipped, so a stopped copy goes on where it was; those of a package another tool made of the same game (iso2god's has the same name) are sent again, so the two never mix. The package is made as [iso2god-rs](https://github.com/iliazeus/iso2god-rs) makes one (MIT, `third_party/iso2god`). Its name and icon on the Xbox home come from the game's own Games on Demand header when it is one. Otherwise the name is Aurora's, else XboxUnity's, else the ISO's, and the icon is Microsoft's (`download.xbox.com`, then `image.xboxlive.com`), else XboxUnity's. Those sites are asked only for the Title ID, and what they said is kept in `Art\` next to the settings, so names and icons stay while the sites are down. A game copied while no icon could be found gets it soon after the console's next update of its game folders, once a site has it: only its header is written again, and the old one is kept first in `Art\` next to the settings (another tool's header is left as it is until it can be kept there). Should the console be switched off just then, the dashboard says how to get the game back. A slow site never holds up the console: the sites are asked only once its game folders are written.
 
 - **A game on several discs**: **Copy all N discs** puts every disc on the console, install discs last.
 - **Original Xbox games** are copied as their files to `Hdd1:\Games\<game>\`, and Aurora is asked to scan that folder.
@@ -607,7 +611,7 @@ Bonus discs and discs with arcade games, demos or DLC work the same way: each pa
 
 ### Title updates
 
-The **Title updates** page, and each game's page, look up the game's updates on [XboxUnity](https://xboxunity.net) and put the right one on your consoles: the update made for the disc's own Media ID, newest first, with older versions to pick from. **Update every console** puts each game's newest update on every console that has the game (as a tile or installed). The server downloads each update once to `TitleUpdates\` next to its settings, checks its size, its Content ID (the checksum XboxUnity lists) and that it is for this game, and sends it where Aurora loads it: `Hdd1:\Content\0000000000000000\<Title ID>\000B0000\`, or `Hdd1:\Cache\` for a `TU_` file. An older update of the same game is moved to `NetDisc360\Title updates\<Title ID>\` on the console, never deleted, so Aurora loads only the new one. Each console's **Check** reads which updates it already has (`GET /api/titleupdates?game=`, `POST /api/titleupdates/install`, `POST /api/titleupdates/scan`).
+The **Title updates** page, and each game's page, look up the game's updates on [XboxUnity](https://xboxunity.net) and put the right one on your consoles: the update made for the disc's own Media ID, newest first, with older versions to pick from. **Update every console** puts each game's newest update on every console that has the game (as a tile or installed). The server downloads each update once to `TitleUpdates\` next to its settings, checks its size, its Content ID (the checksum XboxUnity lists) and that it is for this game, and sends it where Aurora loads it: `Hdd1:\Content\0000000000000000\<Title ID>\000B0000\`, or `Hdd1:\Cache\` for a `TU_` file. An older update of the same game is moved to `NetDisc360\Title updates\<Title ID>\` on the console, never deleted, so Aurora loads only the new one. Each console's **Check** reads which updates it already has (`GET /api/titleupdates?game=`, `POST /api/titleupdates/install`, `POST /api/titleupdates/scan`). XboxUnity's list for each game is kept there too and used for a week (the server looks again by itself each day, and once an hour while XboxUnity doesn't answer); while XboxUnity is down, the list it gave before is used, so updates already on the PC still install, and the game's page says how old that list is.
 
 Like Aurora's title update manager, each console's row lists every update of the game it has: the one it loads (**On**), ones moved aside, and the copies Aurora keeps in its own store (`Data\TitleUpdates`, only read). **Use this one** makes another version the one the game loads: one moved aside is moved back, one in Aurora's store is copied (Aurora's copy stays). **Turn updates off** moves the game's updates aside, so it starts as it is on the disc. Nothing is deleted, and only this computer goes online: the consoles get the files over Aurora's FTP (`POST /api/titleupdates/use`, `POST /api/titleupdates/off`).
 
@@ -620,7 +624,8 @@ Aurora keeps its own list of the update each game has on, and each time it start
 - **The console's debug monitor (`xbdm.xex`) has no login at all**: anything on your network can reach port 730 on a console that loads it, and NetDisc360's **Turn off** uses that. Load it only on a network you trust.
 - **Keep the NetISO server on your home network.** The NetISO protocol has no login: anything that can reach port 4323 can list and read the games you serve. Don't forward that port from the internet. When Windows Firewall asks, allow `NetDisc360.exe` on private networks only. The Docker image runs as an unprivileged user and only needs read access to your games.
 - **Give the dashboard a password when other devices can open it.** On Windows only the PC itself can open it until you turn on **Other devices can open it**, which needs a password. In Docker it is open to your network, so set one. The password is kept only as a salted hash; logging in gives the browser a cookie for 30 days, and changing the password logs every browser out. Without a password the dashboard only answers to addresses and local names (like `nas.local`), so a web site can't reach it through your browser, and it only takes requests from its own page. The login cookie is signed with a random key kept next to the settings file (`session.key`), not with anything a backup holds. Don't forward port 8360 from the internet either.
-- **Covers on the dashboard.** Your browser downloads them from GitHub (the XboxUnity-Scraper archive), asking only for each game's Title ID. Turn them off under **Settings > Dashboard**. **Latest releases** (in the sidebar) asks GitHub for the newest version of NetDisc360, FastFTP360 and NetUsb360 only when you open it. Apart from the update check below, the server itself never goes online.
+- **Covers on the dashboard.** Your browser downloads them from GitHub (the XboxUnity-Scraper archive), asking only for each game's Title ID. Turn them off under **Settings > Dashboard**. **Latest releases** (in the sidebar) asks GitHub for the newest version of NetDisc360, FastFTP360 and NetUsb360 only when you open it. Apart from the update check below, the server itself goes online only for title updates (XboxUnity) and for the names and icons of the Games on Demand packages it makes (Microsoft's `download.xbox.com` and `image.xboxlive.com`, then XboxUnity), asking only for each game's Title ID.
+- **Anonymous statistics only if you say yes.** On first start the dashboard asks once whether NetDisc360 may send a few totals once a day: how many games and consoles you have, how much was streamed, how many games were started, its version and the kind of system, with a random install id. Never game names, gamertags, console names, folders or addresses. **Settings > Statistics** shows exactly what is sent and turns it off, which also removes your numbers from the totals. See [stats/README.md](stats/README.md).
 - **Backups hold Aurora's FTP login and the dashboard password's hash**, like the settings file (the FTP password is encrypted on Windows, so a backup restored on another PC or in Docker keeps the FTP password already set there). Keep downloaded backups where only you can read them.
 - **Updates come only from this project's GitHub releases.** On Windows the server asks GitHub's API for the newest release and, when you install it, downloads its `NetDisc360.exe` over HTTPS and installs it only if it comes from this project's releases and its size and SHA-256 match what GitHub lists for the release. Builds that carry an update key also need the release's signature, `NetDisc360.exe.sig`, to match that key, so not even a release put up by someone else on this GitHub page gets installed. Turn off **Look for updates** under **Settings > Updates** to stop it. In Docker the dashboard asks GitHub from your browser instead.
 - The server only reads your game folders; it never writes to them. On the console it writes only inside `--xbox-folder`, unless `--no-category` the one Aurora script above, and the empty art files of the two apps above in Aurora's `Data\GameData`.
@@ -633,12 +638,6 @@ Aurora keeps its own list of the update each game has on, and each time it start
 - Disc swaps work for a game started from its tile, with every disc in your game folders. They have been tested with GTA V.
 - The launcher has no title name of its own; Aurora names each game from its online lookup by Title ID.
 - With `NetISO.xex` loaded first, `NetDisc360.xex` patches `NetISO.xex` 1.0 in memory and checks that its code is exactly where it expects; with any other NetISO version it leaves the plugin alone, so the Guide fix and the speed-up are off. Its own drive has neither problem.
-
-## NetISO Sync (for other NetISO servers)
-
-If your PC runs another NetISO server (`netiso-srv`, `server.exe`) instead of NetDisc360, NetISO Sync makes the game folders from the console. `build\NetISO Sync\` is the launcher without a game: copied to `Hdd1:\Apps\NetISO Sync` and started from Aurora, it asks the NetISO server for its ISOs, writes and removes game folders the way `NetDisc360.exe` does, and returns to Aurora. It reads ISOs only (no extracted folders or GOD packages, which only `NetDisc360.exe` serves) and doesn't change Aurora's category or start a scan.
-
-`server=` in its `netiso.ini` names the server if `netiso.xex.txt` doesn't, and `after=` names what to start when it's done (to run it at every boot as DashLaunch's Default, set `after=` to Aurora's XEX). `tools\netiso_aurora.py` makes the same folders on a PC, for copying by hand.
 
 ## How it works
 
@@ -654,9 +653,9 @@ You need Visual Studio 2022 with the "Desktop development with C++" workload, an
 .\build.ps1 -Tests
 ```
 
-This makes `build\NetDisc360.exe` (with the launcher built in), `build\NetDisc360.xex`, `build\NetISO Sync\` and `build\NetISO-Sync.zip` (the launchers, as the release and the Docker image use them). The Docker image builds the server for Linux from the same source; see the [`Dockerfile`](Dockerfile).
+This makes `build\NetDisc360.exe` (with the launcher built in), `build\NetDisc360.xex`, and `build\NetISO Sync\` (the launchers, which the exe carries; the Docker image takes them out of the release's `NetDisc360.exe`; for using them without NetDisc360's server, see [NetISO Sync](docs/how-it-works.md#netiso-sync-for-other-netiso-servers)). The Docker image builds the server for Linux from the same source; see the [`Dockerfile`](Dockerfile).
 
-After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes `build\NetDisc360-<version>.7z` for the Xbox 360 Homebrew Store, with `NetDisc360.xex`, [`store\readme.txt`](store/readme.txt) and the license, which the store unpacks into `Apps\NetDisc360\`, and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
+After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes the console download `build\NetDisc360-<version>.7z`, with `NetDisc360.xex`, the example [`NetDisc360.ini`](store/NetDisc360.ini), [`store\readme.txt`](store/readme.txt) and the license (the Xbox 360 Homebrew Store unpacks the same 7z into `Apps\NetDisc360\`), and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
 
 Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc360/tree/dev), not `main`: each change there is published as the `dev` Docker image for testing, and `main` only gets `dev` merged into it for a release. To make a release, see [RELEASING.md](RELEASING.md).
 
@@ -678,8 +677,12 @@ Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc36
 - [miniz](https://github.com/richgel999/miniz) (MIT, `third_party/miniz/LICENSE`) for compressed games and `.zip` archives, and the [LZMA SDK](https://www.7-zip.org/sdk.html) by Igor Pavlov (public domain, `third_party/lzma/lzma-sdk.txt`) for `.7z` archives.
 - [Lucide](https://lucide.dev) icons (ISC, `third_party/lucide/LICENSE`) for the dashboard. Its covers come from [XboxUnity](https://xboxunity.net), through the [XboxUnity-Scraper](https://github.com/UncreativeXenon/XboxUnity-Scraper) archive.
 
-Xbox and Xbox 360 are trademarks of Microsoft. This project is not affiliated with Microsoft, cOz or Team Phoenix. Use it only with games you own.
+## ☕ Support
 
-## License
+If NetDisc360 brought your game library to your Xbox 360, you can [buy me a coffee](https://buymeacoffee.com/marcusisdahl). Thank you!
 
-MIT, see [LICENSE](LICENSE). The files in `third_party/` keep their own licenses.
+## 📄 License
+
+GNU General Public License v3.0 or later, see [LICENSE](LICENSE), with an [extra permission](LICENSE-XDK-EXCEPTION.md) to link the Xbox builds against the Xbox 360 SDK's libraries. The code in `third_party/` keeps its own licenses, all compatible: Dear ImGui, iso2god-rs and miniz (MIT), the Roboto font (Apache 2.0), Lucide (ISC) and the LZMA SDK (public domain). The System Link list in `data/systemlink.json`, and `server/systemlink.cpp` made from it, are under CC BY-SA 4.0 ([data/README.md](data/README.md#licence)). No Microsoft code, firmware or Xbox 360 SDK files are included, and neither is NetISO's `NetISO.xex`.
+
+Not affiliated with or endorsed by Microsoft, cOz or Team Phoenix. Xbox, Xbox 360 and Xbox Live are trademarks of Microsoft. NetDisc360 loads a plugin on your console, writes to Aurora's game list and settings over FTP, and patches `NetISO.xex` in memory when it's loaded; use it at your own risk, and only with games you own.

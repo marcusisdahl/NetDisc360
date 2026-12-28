@@ -94,6 +94,24 @@ def run_aurora_script(path, xbox, content, settings):
 from test_generator import execution_info, header_digest, write_iso, xex  # noqa: E402
 
 SERVER = os.environ.get("NETDISC_SERVER") or os.path.join(ROOT, "build", "host", "netdisc")
+# The version and base version a tile's launcher gets (shared/library.h's
+# LauncherVersion): no title update of its game is made for it.
+LAUNCHER_VERSION = 0x7FFFFFFF
+
+
+def tile_info(media_id, title_id, disc=1, discs=1):
+    """The execution info of a tile's launcher for a game with these IDs."""
+    return struct.pack(">IIIIBBBBI", media_id, LAUNCHER_VERSION, LAUNCHER_VERSION, title_id, 0, 0, disc, discs, 0)
+
+
+def xex_info(data):
+    """The execution info (header 0x40006) of an XEX: media, version, base version, title."""
+    count = struct.unpack(">I", data[0x14:0x18])[0]
+    for i in range(count):
+        key, at = struct.unpack(">II", data[0x18 + 8 * i:0x20 + 8 * i])
+        if key == 0x40006:
+            return struct.unpack(">IIII", data[at:at + 16])
+    return None
 LUA = shutil.which("lua5.2") or shutil.which("lua")
 
 # The part of Aurora 0.7b.2's Media\Scripts\Content\FilterFunctions.lua the server edits.
@@ -117,7 +135,7 @@ def build_server():
     sources = [os.path.join(ROOT, p) for p in ("server/main.cpp", "server/discs.cpp", "server/discmap.cpp", "server/xefu.cpp", "server/ftp.cpp",
                                                "server/web.cpp", "server/config.cpp", "server/backup.cpp", "server/update.cpp",
                                                "server/installed.cpp", "server/aurora.cpp", "server/auroradb.cpp", "server/titleupdates.cpp", "server/system.cpp", "server/saves.cpp", "server/wake.cpp",
-                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/health.cpp",
+                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/stats.cpp", "server/health.cpp",
                                                "server/compress.cpp", "server/codecs.cpp", "shared/library.cpp", "shared/isvr.cpp")]
     subprocess.run(["g++", "-std=c++11", "-O1", "-Wall", "-pthread", "-include", os.path.join(HERE, "posix_compat.h"),
                     "-o", SERVER] + sources, check=True)
@@ -191,6 +209,32 @@ def free_port():
     with socket.socket() as s:
         s.bind(("", 0))
         return s.getsockname()[1]
+
+
+def save_backup(folder, name, files, console="10.10.1.43", computer="Laptop", title="4D5307E6", game="Halo 3"):
+    """A save backup as the server makes them, here another console's (synced
+    from another computer): files by "<XUID>/<file>". With console None, one
+    made before backups said where they came from."""
+    os.makedirs(folder, exist_ok=True)
+    profiles = sorted({path.split("/")[0] for path in files})
+    where = "" if console is None else "console=%s\r\ncomputer=%s\r\n" % (console, computer)
+    with zipfile.ZipFile(os.path.join(folder, name), "w") as z:
+        z.writestr("save.ini", "title_id=%s\r\ngame=%s\r\n%stime=0\r\n%s"
+                   % (title, game, "".join("profile_%s=\r\n" % p for p in profiles), where))
+        for path, data in files.items():
+            z.writestr(path, data)
+
+
+def read_backups(folder):
+    """Each save backup in folder, oldest first: (name, its save.ini, its other files)."""
+    out = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if not name.endswith(".zip"):
+            continue
+        with zipfile.ZipFile(os.path.join(folder, name)) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        out.append((name, files.pop("save.ini").decode(), files))
+    return out
 
 
 AURORA_XEX = "\\Device\\Harddisk0\\Partition1\\Apps\\Aurora\\Aurora.xex"
@@ -380,8 +424,10 @@ class MediaSharing(http.server.ThreadingHTTPServer):
     it: its own name (friendlyName) and fixed id (UDN)."""
     daemon_threads = True
 
-    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0):
+    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0,
+                 serial="466874784105"):
         outer = self
+        self.serial = serial
         self.name, self.udn, self.model, self.asked = name, udn, model, 0
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -393,8 +439,8 @@ class MediaSharing(http.server.ThreadingHTTPServer):
                 body = ('<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major>'
                         '<minor>0</minor></specVersion><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
                         '<manufacturer>Microsoft Corporation</manufacturer><modelName>%s</modelName><modelNumber>2</modelNumber>'
-                        '<friendlyName>%s</friendlyName><serialNumber>466874784105</serialNumber><UDN>%s</UDN></device></root>'
-                        % (outer.model, outer.name, outer.udn)).encode()
+                        '<friendlyName>%s</friendlyName><serialNumber>%s</serialNumber><UDN>%s</UDN></device></root>'
+                        % (outer.model, outer.name, outer.serial, outer.udn)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", 'text/xml; charset="utf-8"')
                 self.send_header("Connection", "close")
@@ -414,7 +460,18 @@ class MediaSharing(http.server.ThreadingHTTPServer):
 class FakeUnityHandler(http.server.BaseHTTPRequestHandler):
     """XboxUnity's TitleUpdateInfo.php and TitleUpdate.php, from self.server.titles
     ({Title ID: answer}) and self.server.files ({id: (name, bytes)}); and its
-    TitleList.php and Icon.php, from self.server.names and .icons ({Title ID: ...})."""
+    TitleList.php and Icon.php, from self.server.names and .icons ({Title ID: ...}).
+    Its outages: self.server.down is an HTTP status every answer is, or
+    "hang" for none at all (the connection closed after self.server.hang
+    seconds), or a dict of those by path (only Icon.php's: {"/Resources/Lib/
+    Icon.php": 500}) or by path and query (one game's list: {"/Resources/Lib/
+    TitleUpdateInfo.php?titleid=4D5307E6": 500}), and self.server.slow the
+    seconds every answer takes (self.server.trickle: the seconds between
+    each 32 KB of an update's file). Also
+    Microsoft's icons, as --xbox-images asks for them: the tile.png on
+    download.xbox.com (only for a Title ID in lower case, as there) from
+    self.server.tiles, and the icon on image.xboxlive.com from
+    self.server.xbox_icons ({Title ID: PNG})."""
     def log_message(self, *args):
         pass
 
@@ -422,6 +479,30 @@ class FakeUnityHandler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(url.query)
         self.server.asked.append(self.path)
+        time.sleep(getattr(self.server, "slow", 0))
+        down = getattr(self.server, "down", None)
+        if isinstance(down, dict):
+            down = down.get(url.path + "?" + url.query, down.get(url.path))
+        if down == "hang":
+            time.sleep(getattr(self.server, "hang", 5))
+            self.close_connection = True
+            return
+        if down:
+            self.send_response(down)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        tile = re.match(r"/content/images/66acd000-77fe-1000-9115-d802([0-9a-f]{8})/1033/tile\.png$", url.path)
+        icon = re.match(r"/global/t\.([0-9A-Fa-f]{8})/icon/0/8000$", url.path)
+        found = (getattr(self.server, "tiles", {}).get(tile.group(1).upper()) if tile else
+                 getattr(self.server, "xbox_icons", {}).get(icon.group(1).upper()) if icon else None)
+        if found:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(found)))
+            self.end_headers()
+            self.wfile.write(found)
+            return
         if url.path == "/Resources/Lib/TitleUpdateInfo.php":
             body = json.dumps(self.server.titles.get(query.get("titleid", [""])[0], [])).encode()
             self.send_response(200)
@@ -460,10 +541,60 @@ class FakeUnityHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            # self.server.trickle: seconds between 32 KB parts, a download that takes a while.
+            trickle = getattr(self.server, "trickle", 0)
+            for at in range(0, len(data), 32768 if trickle else max(1, len(data))):
+                self.wfile.write(data[at:at + 32768] if trickle else data)
+                self.wfile.flush()
+                time.sleep(trickle)
             return
         self.send_response(404)
         self.end_headers()
+
+
+def fake_unity(test, **answers):
+    """A FakeUnityHandler server for test (its base address in .base), with
+    answers set on it, stopped when the test ends."""
+    unity = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeUnityHandler)
+    unity.asked, unity.titles, unity.files = [], {}, {}
+    for key, value in answers.items():
+        setattr(unity, key, value)
+    unity.base = "http://127.0.0.1:%d" % unity.server_port
+    threading.Thread(target=unity.serve_forever, daemon=True).start()
+    test.addCleanup(unity.server_close)
+    test.addCleanup(unity.shutdown)
+    return unity
+
+
+def png(size=3000):
+    """Bytes that pass for a PNG: its signature, then anything."""
+    return b"\x89PNG\r\n\x1a\n" + os.urandom(size)
+
+
+def god_package_header(title_id, media_id, name, icon=None, signed=False, own=False):
+    """A whole Games on Demand header (0xB000 bytes) as iso2god and NetDisc360
+    make them from iso2god's empty LIVE package: unsigned, version 1
+    metadata, both thumbnails said to be 0x3841 bytes but only zeros (own: 0
+    bytes, as Copy to Xbox makes one without an icon); or with icon in them,
+    or signed (bytes where Microsoft's signature is). Its digest at 0x32C
+    covers the rest."""
+    h = bytearray(0xB000)
+    h[0:4] = b"LIVE"
+    if signed:
+        h[4:0x22C] = os.urandom(0x228)
+    struct.pack_into(">I", h, 0x340, 0xAD0E)  # Its header size: its digest covers 0x344 up to 0xB000.
+    struct.pack_into(">I", h, 0x344, 0x7000)
+    struct.pack_into(">I", h, 0x354, media_id)
+    struct.pack_into(">I", h, 0x360, title_id)
+    struct.pack_into(">I", h, 0x3A9, 1)
+    encoded = name.encode("utf-16-be")
+    h[0x411:0x411 + len(encoded)] = encoded
+    struct.pack_into(">II", h, 0x1712, *((len(icon), len(icon)) if icon else (0, 0) if own else (0x3841, 0x3841)))
+    if icon:
+        h[0x171A:0x171A + len(icon)] = icon
+        h[0x571A:0x571A + len(icon)] = icon
+    h[0x32C:0x340] = hashlib.sha1(bytes(h[0x344:0x344 + 0xACBC])).digest()
+    return bytes(h)
 
 
 def tu_package(title_id, media_id, name, size=0x3000):
@@ -611,8 +742,8 @@ def xbe(title_id):
 class Client:
     """The NetISO protocol, as the console's plugin speaks it."""
 
-    def __init__(self, port):
-        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+    def __init__(self, port, source=None):
+        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10, source_address=(source, 0) if source else None)
 
     def close(self):
         self.conn.close()
@@ -674,7 +805,7 @@ class ServerTest(unittest.TestCase):
         # binds it; then the server says so and stops, and gets another.
         for _ in range(3):
             self.port = free_port()
-            self.server = subprocess.Popen([SERVER, self.isos, "--port", str(self.port), "--no-push", "--web-port", "0", "--no-auto-profiles", "--xboxunity", ""] + self.ports() + list(extra),
+            self.server = subprocess.Popen([SERVER, self.isos, "--port", str(self.port), "--no-push", "--web-port", "0", "--no-auto-profiles", "--xboxunity", "", "--xbox-images", ""] + self.ports() + list(extra),
                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             deadline = time.time() + 10
             said = []
@@ -854,7 +985,7 @@ class Push(ServerTest):
     def push(self, expect=0, ftp_port=None, extra=()):
         result = subprocess.run([SERVER, self.isos, "--port", str(free_port()), "--push-once", "--xbox", "127.0.0.1",
                                  "--web-port", "0", "--ftp-port", str(ftp_port or self.ftp.server_address[1]),
-                                 "--launcher", self.launcher, "--boot", self.boot, "--xboxunity", ""] + list(extra),
+                                 "--launcher", self.launcher, "--boot", self.boot, "--xboxunity", "", "--xbox-images", ""] + list(extra),
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
         return result.stdout
@@ -874,7 +1005,7 @@ class Push(ServerTest):
         with open(os.path.join(folder, "default.xex"), "rb") as f:
             launcher = f.read()
         self.assertIn(b"LAUNCHER CODE", launcher)
-        self.assertIn(execution_info(0x1A2B3C4D, 0x4D5307E6), launcher)
+        self.assertIn(tile_info(0x1A2B3C4D, 0x4D5307E6), launcher)
         stored, computed = header_digest(launcher)
         self.assertEqual(stored, computed)
         with open(os.path.join(folder, "netiso.ini")) as f:
@@ -960,7 +1091,7 @@ class Push(ServerTest):
         # Nothing new: nothing written. The tile is no installed copy, so Halo 3 keeps its game folder.
         self.ftp.stored.clear()
         out = self.push(extra=("--config", config))
-        self.assertEqual([p for p in self.ftp.stored if "Content" in p or "NetDisc360/GOD" in p], [])
+        self.assertEqual([p for p in self.ftp.stored if p.startswith(("4E4433", "Data"))], [])  # The FTP server hears names only.
         self.assertTrue(os.path.isdir(os.path.join(home, "Halo 3")))
         # Back to folders: the package and the game folder in GOD go; the other game's copy stays.
         with open(config, "w") as f:
@@ -1032,17 +1163,449 @@ class Push(ServerTest):
             self.assertEqual(halo[0x171A:0x971A], bytes(0x8000))
             self.read_god_files(os.path.join(content, "454108E6", "00007000", "4E4433015C087C2C"))
             self.assertIn('named "skate. 3" with its icon', out)
-            # XboxUnity is asked once a title while the server runs; its answer
-            # is the same, so the next push writes nothing.
+            # XboxUnity's answers are kept next to the settings, so the next
+            # push (its own server run) asks nothing and writes nothing.
+            art = os.path.join(self.tmp.name, "Art", "454108E6")
+            with open(os.path.join(art, "icon.png"), "rb") as f:
+                self.assertEqual(f.read(), icon)
+            with open(os.path.join(art, "art.ini"), encoding="utf-8") as f:
+                self.assertIn("name=skate. 3", f.read())
+            asked = len(unity.asked)
             self.ftp.stored.clear()
             self.push(extra=address)
-            self.assertEqual([p for p in self.ftp.stored if "Content" in p], [])
+            self.assertEqual([p for p in self.ftp.stored if p.startswith(("4E4433", "Data"))], [])  # The FTP server hears names only.
+            self.assertEqual(unity.asked[asked:], [])
         finally:
             unity.shutdown()
             unity.server_close()
+        # Only for the titles with no name from Aurora (Skate 3, Fable II and
+        # Mass Effect 2, its discs asked once), and only once.
         lists = [a for a in unity.asked if a.startswith("/Resources/Lib/TitleList.php")]
-        self.assertEqual(len(lists), 8)  # 4 titles, 2 pushes (each its own server run).
-        self.assertTrue(all("search=" in a for a in lists))
+        self.assertEqual(sorted(a.split("search=")[1][:8] for a in lists), ["454108C2", "454108E6", "4D5307F1"])
+
+    def test_keeps_games_on_demand_icons_while_xboxunity_is_down(self):
+        # XboxUnity's outages (HTTP 500s, answers that never come) never take
+        # the icon or name off a tile on the Xbox home: the tile isn't written
+        # again to lose them, as it was (and again once XboxUnity was back).
+        self.add_iso("Skate 3 (USA).iso", 0x5C087C2C, 0x454108E6)
+        icon = png()
+        unity = fake_unity(self, names={"454108E6": "skate. 3"}, icons={"454108E6": icon})
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        with open(config, "w") as f:
+            f.write("tile_mode=god\n")
+        address = ("--config", config, "--xboxunity", unity.base + "/Resources/Lib", "--lookup-seconds", "2")
+        self.push(extra=address)
+        header = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000", "454108E6", "00007000", "4E4433015C087C2C")
+        with open(header, "rb") as f:
+            before = f.read()
+        self.assertEqual(before[0x171A:0x171A + len(icon)], icon)
+        art = os.path.join(self.tmp.name, "Art")
+        kept = os.path.join(art, "454108E6")
+        package = lambda: [p for p in self.ftp.stored if p.startswith(("4E4433", "Data"))]  # The FTP server hears names only.
+
+        def push_in_outage(forget=True):
+            """A push (its own server run), with nothing kept on this computer
+            (as after a restart of an older version) unless not forget: the
+            tile stays as it is, and what the outage gave isn't kept as "no
+            icon", so XboxUnity is asked again once it's back. Its log, and
+            what it asked."""
+            if forget:
+                shutil.rmtree(art, ignore_errors=True)
+            asked = len(unity.asked)
+            self.ftp.stored.clear()
+            out = self.push(extra=address)
+            self.assertEqual(package(), [], out)
+            with open(header, "rb") as f:
+                self.assertEqual(f.read(), before)
+            self.assertFalse(os.path.exists(os.path.join(kept, "icon.png")))
+            if os.path.exists(os.path.join(kept, "art.ini")):
+                with open(os.path.join(kept, "art.ini"), encoding="utf-8") as f:
+                    self.assertNotIn("noicon", f.read())
+            return out, unity.asked[asked:]
+
+        def back():
+            """XboxUnity is back: the same icon and name, so nothing is
+            written, and they're kept again."""
+            unity.down, unity.icons = None, {"454108E6": icon}
+            self.ftp.stored.clear()
+            self.push(extra=address)
+            self.assertEqual(package(), [])
+            with open(os.path.join(kept, "icon.png"), "rb") as f:
+                self.assertEqual(f.read(), icon)
+        for down, said in ((500, "XboxUnity isn't working right now (it answered with error 500)"), ("hang", "XboxUnity didn't answer in time; it may be down")):
+            unity.down, unity.hang = down, 4
+            out, asked = push_in_outage()
+            self.assertIn(said, out)
+            self.assertTrue([a for a in asked if "Icon.php" in a])
+        back()
+        # The kept icon gone (deleted, or its file couldn't be read) is no
+        # answer, never "no icon": asked for again, and meanwhile kept.
+        os.remove(os.path.join(kept, "icon.png"))
+        unity.down = 500
+        _, asked = push_in_outage(forget=False)
+        self.assertTrue([a for a in asked if "Icon.php" in a])
+        back()
+        # Only XboxUnity's icons failing (its names answer).
+        unity.down = {"/Resources/Lib/Icon.php": 500}
+        push_in_outage()
+        # A page about an error in place of the icon (200, not a PNG), as a
+        # site in trouble may give: no answer either, but the site is there,
+        # so it's still asked for the name.
+        unity.down, unity.icons = None, {"454108E6": b"<html><body>Database error</body></html>"}
+        out, asked = push_in_outage()
+        self.assertIn("XboxUnity answered with what isn't an icon", out)
+        self.assertTrue([a for a in asked if "TitleList.php" in a])
+        with open(os.path.join(kept, "art.ini"), encoding="utf-8") as f:
+            self.assertIn("name=skate. 3", f.read())
+        # The tile's header can't be read meanwhile (the console has it
+        # open): left as it is too, not written without its icon, and looked
+        # at again on the next push.
+        unity.down, unity.icons = 500, {"454108E6": icon}
+        self.ftp.locked.add(os.path.normcase(os.path.abspath(header)))
+        out, _ = push_in_outage()
+        self.ftp.locked.clear()
+        self.assertIn("left the Games on Demand tile of Skate 3 (USA) as it is", out)
+        back()
+        # Kept on this computer: a restart, with XboxUnity down again, makes
+        # a tile that has to be written again with them, without asking it.
+        unity.down = 500
+        shutil.rmtree(os.path.dirname(header))
+        asked = len(unity.asked)
+        self.ftp.stored.clear()
+        out = self.push(extra=address)
+        self.assertIn('named "skate. 3" with its icon', out)
+        self.assertEqual(package(), ["Data0000", "4E4433015C087C2C"])
+        with open(header, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(unity.asked[asked:], [])
+
+    def test_gets_games_on_demand_icons_from_microsoft_first(self):
+        # Microsoft's servers still have every title's icon while XboxUnity
+        # is down: download.xbox.com's tile (asked with the Title ID in lower
+        # case: in upper case it isn't found), then image.xboxlive.com's icon,
+        # then XboxUnity's.
+        self.add_iso("Skate 3.iso", 0x5C087C2C, 0x454108E6)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        tile, icon, unity_icon = png(), png(), png()
+        unity = fake_unity(self, tiles={"454108E6": tile}, xbox_icons={"4D5307F1": icon},
+                           icons={"454108E6": png(), "4D5307F1": png(), "4D5307E6": unity_icon})
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        with open(config, "w") as f:
+            f.write("tile_mode=god\n")
+        self.push(extra=("--config", config, "--xboxunity", unity.base + "/Resources/Lib", "--xbox-images", unity.base))
+        content = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000")
+        for title, media, expected in (("454108E6", "5C087C2C", tile), ("4D5307F1", "22223333", icon), ("4D5307E6", "1A2B3C4D", unity_icon)):
+            with open(os.path.join(content, title, "00007000", "4E443301" + media), "rb") as f:
+                h = f.read()
+            self.assertEqual((struct.unpack_from(">I", h, 0x1712)[0], h[0x171A:0x171A + len(expected)]), (len(expected), expected), title)
+        self.assertIn("/content/images/66acd000-77fe-1000-9115-d802454108e6/1033/tile.png", unity.asked)
+        self.assertFalse([a for a in unity.asked if "d802454108E6" in a or "Icon.php?tid=454108E6" in a or "t.454108e6" in a])
+        self.assertIn("/global/t.4d5307f1/icon/0/8000", unity.asked)
+        self.assertFalse([a for a in unity.asked if "Icon.php?tid=4D5307F1" in a])
+
+    def test_gives_a_games_on_demand_game_s_tile_its_own_icon_and_name(self):
+        # A game here as a Games on Demand package has its icon and name in
+        # its own header: its tile gets those, without asking anyone.
+        from test_discs import write_god
+        folder = os.path.join(self.isos, "Halo Reach GOD")
+        write_god(folder, 0x4D53085B, {"default.xex": (40, xex(execution_info(0x13131313, 0x4D53085B)))}, title="Halo: Reach")
+        icon = png()
+        source = os.path.join(folder, "4D53085B", "00007000", "0123456789ABCDEF0123")
+        with open(source, "r+b") as f:
+            f.seek(0x354)
+            f.write(struct.pack(">I", 0x13131313))  # Its Media ID.
+            f.seek(0x1712)
+            f.write(struct.pack(">II", len(icon), 0))
+            f.seek(0x171A)
+            f.write(icon)
+        unity = fake_unity(self, names={"4D53085B": "Halo Reach (XboxUnity)"}, icons={"4D53085B": png()}, tiles={"4D53085B": png()})
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        with open(config, "w") as f:
+            f.write("tile_mode=god\n")
+        out = self.push(extra=("--config", config, "--xboxunity", unity.base + "/Resources/Lib", "--xbox-images", unity.base))
+        with open(os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000", "4D53085B", "00007000", "4E44330113131313"), "rb") as f:
+            h = f.read()
+        self.assertEqual(h[0x411:0x411 + 22].decode("utf-16-be"), "Halo: Reach", out)
+        self.assertEqual((struct.unpack_from(">II", h, 0x1712), h[0x171A:0x171A + len(icon)]), ((len(icon), len(icon)), icon))
+        self.assertEqual(unity.asked, [])
+
+    def test_puts_the_icon_back_in_games_copied_without_one(self):
+        # Games copied to the console from here while no icon could be found
+        # get it in their header on the next push; the Data files stay. Never
+        # a signed package (Microsoft's), one with an icon, a game not here,
+        # or one whose digest doesn't cover the header as iso2god's does
+        # (another tool's: worked out again, it wouldn't fit it).
+        self.add_iso("SSX.iso", 0x55ABAB6C, 0x4541096D)
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Skate 3.iso", 0x5C087C2C, 0x454108E6)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        self.add_iso("Gears of War.iso", 0x44445555, 0x4D5307D5)
+        content = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000")
+        own = png()
+        shorter = bytearray(god_package_header(0x4D5307F1, 0x22223333, "Fable II"))
+        struct.pack_into(">I", shorter, 0x340, 0x971A)  # A header of 0xA000 bytes, its digest for those.
+        shorter[0x32C:0x340] = hashlib.sha1(bytes(shorter[0x344:0xA000])).digest()
+        stale = bytearray(god_package_header(0x4D5307D5, 0x44445555, "Gears of War"))
+        stale[0x32C:0x340] = bytes(20)  # A digest that's wrong already.
+        headers = {"4541096D/00007000/55ABAB6C": god_package_header(0x4541096D, 0x55ABAB6C, "SSX"),
+                   "4D5307E6/00007000/1A2B3C4D": god_package_header(0x4D5307E6, 0x1A2B3C4D, "Halo 3", signed=True),
+                   "454108E6/00007000/5C087C2C": god_package_header(0x454108E6, 0x5C087C2C, "skate. 3", icon=own),
+                   "41560817/00007000/AABBCCDD": god_package_header(0x41560817, 0xAABBCCDD, "Not here"),
+                   "4D5307F1/00007000/22223333": bytes(shorter),
+                   "4D5307D5/00007000/44445555": bytes(stale)}
+        for path, data in headers.items():
+            os.makedirs(os.path.join(content, *path.split("/")) + ".data")
+            with open(os.path.join(content, *path.split("/")), "wb") as f:
+                f.write(data)
+            with open(os.path.join(content, *path.split("/")) + ".data/Data0000", "wb") as f:
+                f.write(b"DATA")
+        icon = png()
+        unity = fake_unity(self, tiles={t: icon for t in ("4541096D", "4D5307E6", "454108E6", "41560817", "4D5307F1", "4D5307D5")},
+                           names={"4541096D": "SSX"})
+        sources = ("--xbox-images", unity.base, "--xboxunity", unity.base + "/Resources/Lib")
+        ssx = os.path.join(content, "4541096D", "00007000", "55ABAB6C")
+        package = lambda: [p for p in self.ftp.stored if p in ("55ABAB6C", "1A2B3C4D", "5C087C2C", "AABBCCDD", "22223333", "44445555") or p.startswith("Data")]  # Names only.
+        # Its header cut short on the way (the network, the console switched
+        # off) would take the game off the Xbox home: it's put back as it was.
+        self.ftp.cut["55ABAB6C"] = 1
+        out = self.push(extra=sources)
+        self.assertIn("couldn't put SSX's icon in its Games on Demand header", out)
+        self.assertIn("(it's as it was)", out)
+        with open(ssx, "rb") as f:
+            self.assertEqual(f.read(), headers["4541096D/00007000/55ABAB6C"])
+        self.ftp.stored.clear()
+        out = self.push(extra=sources)
+        self.assertIn("put SSX's icon in its Games on Demand header", out)
+        self.assertEqual(package(), ["55ABAB6C"])
+        expected = bytearray(headers["4541096D/00007000/55ABAB6C"])
+        struct.pack_into(">II", expected, 0x1712, len(icon), len(icon))
+        expected[0x171A:0x171A + len(icon)] = icon
+        expected[0x571A:0x571A + len(icon)] = icon
+        expected[0x32C:0x340] = hashlib.sha1(bytes(expected[0x344:0x344 + 0xACBC])).digest()
+        for path, data in headers.items():
+            with open(os.path.join(content, *path.split("/")), "rb") as f:
+                self.assertEqual(f.read(), bytes(expected) if path.startswith("4541096D") else data, path)
+        # Only its icon was looked for: XboxUnity wasn't asked for a name.
+        self.assertFalse([a for a in unity.asked if "TitleList.php" in a or "Icon.php" in a])
+        # It has its icon now: nothing to do.
+        self.ftp.stored.clear()
+        self.push(extra=sources)
+        self.assertEqual(package(), [])
+        # Cut short, and not put back either: the user is told how to get the game back.
+        with open(ssx, "wb") as f:
+            f.write(headers["4541096D/00007000/55ABAB6C"])
+        self.ftp.cut["55ABAB6C"] = 2
+        out = self.push(extra=sources)
+        self.assertIn("nor could the header be put back as it was", out)
+        self.assertLess(os.path.getsize(ssx), 0xB000)
+
+    def test_keeps_a_games_on_demand_header_on_this_pc_before_putting_its_icon_in(self):
+        # The header an icon goes into is kept next to the settings first,
+        # each console's its own. Should writing it and putting it back both
+        # fail, the user is told how to get the game back: a package
+        # NetDisc360 made of the disc here, Copy to Xbox makes again (sending
+        # only what's missing); another tool's (iso2god's), or one made of
+        # another disc of the game, it would send whole (and as another
+        # package), so its header kept here goes back.
+        self.add_iso("SSX.iso", 0x55ABAB6C, 0x4541096D)
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        content = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000")
+        headers = {("4541096D", "55ABAB6C"): god_package_header(0x4541096D, 0x55ABAB6C, "SSX"),  # Its thumbnails said to be 0x3841 bytes.
+                   ("4D5307E6", "1A2B3C4D"): god_package_header(0x4D5307E6, 0x1A2B3C4D, "Halo 3", own=True),
+                   ("4D5307E6", "0BADD15C"): god_package_header(0x4D5307E6, 0x0BADD15C, "Halo 3", own=True)}  # Of a disc no longer here.
+
+        def put_back():
+            for (title, media), data in headers.items():
+                os.makedirs(os.path.join(content, title, "00007000", media + ".data"), exist_ok=True)
+                with open(os.path.join(content, title, "00007000", media), "wb") as f:
+                    f.write(data)
+                with open(os.path.join(content, title, "00007000", media + ".data", "Data0000"), "wb") as f:
+                    f.write(b"DATA")
+                self.ftp.cut[media] = 2  # Cut short, and so is putting it back.
+        sites = fake_unity(self, tiles={"4541096D": png(), "4D5307E6": png()})
+        # Without a settings file, there's nowhere to keep it.
+        put_back()
+        out = self.push(extra=("--xbox-images", sites.base))
+        self.assertIn("nor could the header be put back as it was. Copy SSX to Xbox again if it's gone from the Xbox home: "
+                      "all of it is sent again, as another tool made the copy there.", out)
+        self.assertIn("nor could the header be put back as it was. Copy Halo 3 to Xbox again if it's gone from the Xbox home: "
+                      "only what's missing is sent.", out)
+        self.assertIn("nor could the header be put back as it was. Copy Halo 3 to Xbox again if it's gone from the Xbox home: "
+                      "all of it is sent again.", out)  # 0BADD15C's.
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        open(config, "w").close()
+        put_back()
+        out = self.push(extra=("--config", config, "--xbox-images", sites.base))
+        kept = {key: os.path.join(self.tmp.name, "Art", key[0], "127.0.0.1-%s.orig" % key[1]) for key in headers}
+        for key, data in headers.items():
+            with open(kept[key], "rb") as f:
+                self.assertEqual(f.read(), data, key)
+        self.assertIn("nor could the header be put back as it was. Put SSX's old header back if it's gone from the Xbox home: copy %s "
+                      "to the console as /Hdd1/Content/0000000000000000/4541096D/00007000/55ABAB6C." % kept["4541096D", "55ABAB6C"], out)
+        self.assertNotIn("Copy SSX to Xbox", out)
+        self.assertIn("Copy Halo 3 to Xbox again if it's gone from the Xbox home: only what's missing is sent "
+                      "(its old header is kept in %s)." % kept["4D5307E6", "1A2B3C4D"], out)
+        self.assertIn("Put Halo 3's old header back if it's gone from the Xbox home: copy %s to the console as "
+                      "/Hdd1/Content/0000000000000000/4D5307E6/00007000/0BADD15C." % kept["4D5307E6", "0BADD15C"], out)
+
+    def test_leaves_another_tools_header_alone_while_it_cant_be_kept_on_this_pc(self):
+        # Writing another tool's header cut short could only be undone by
+        # sending the whole game again: while it can't be kept on this PC
+        # first (its drive is full), its icon waits, and the log says what to
+        # do. NetDisc360's own, which Copy to Xbox makes again, gets its icon.
+        self.add_iso("SSX.iso", 0x55ABAB6C, 0x4541096D)
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        content = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000")
+        headers = {("4541096D", "55ABAB6C"): god_package_header(0x4541096D, 0x55ABAB6C, "SSX"),
+                   ("4D5307E6", "1A2B3C4D"): god_package_header(0x4D5307E6, 0x1A2B3C4D, "Halo 3", own=True)}
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        open(config, "w").close()
+        for title, media in headers:
+            path = os.path.join(content, title, "00007000", media)
+            os.makedirs(path + ".data")
+            with open(path, "wb") as f:
+                f.write(headers[title, media])
+            with open(os.path.join(path + ".data", "Data0000"), "wb") as f:
+                f.write(b"DATA")
+            # A folder where the kept header goes: it can't be written.
+            os.makedirs(os.path.join(self.tmp.name, "Art", title, "127.0.0.1-%s.orig" % media))
+        icon = png()
+        sites = fake_unity(self, tiles={"4541096D": icon, "4D5307E6": icon})
+        out = self.push(extra=("--config", config, "--xbox-images", sites.base))
+        self.assertIn("couldn't put SSX's icon in its Games on Demand header /Hdd1/Content/0000000000000000/4541096D/00007000/55ABAB6C: "
+                      "make room on this PC's drive, or let NetDisc360 write to %s: the console's header is kept there first, so it can "
+                      "be put back (it's as it was)" % os.path.join(self.tmp.name, "Art", "4541096D", "127.0.0.1-55ABAB6C.orig"), out)
+        for (title, media), data in headers.items():
+            with open(os.path.join(content, title, "00007000", media), "rb") as f:
+                there = f.read()
+            if title == "4541096D":
+                self.assertEqual(there, data)
+            else:
+                self.assertEqual(there[0x171A:0x171A + len(icon)], icon)
+
+    def read_on(self, server):
+        """Reads server's output as it comes (the lines, in a list that grows),
+        so a long log never fills its pipe: on Windows that holds 4 KB, and
+        the server's next line would wait for room, holding the log's lock."""
+        lines = []
+        threading.Thread(target=lambda: lines.extend(server.stdout), daemon=True).start()
+        return lines
+
+    def put_god(self, xbox, title_id, media_id, name):
+        """An unsigned Games on Demand package without an icon on the console
+        whose files are in xbox (as iso2god makes one); its header's path."""
+        path = os.path.join(xbox, "Hdd1", "Content", "0000000000000000", "%08X" % title_id, "00007000", "%08X" % media_id)
+        os.makedirs(path + ".data")
+        with open(os.path.join(path + ".data", "Data0000"), "wb") as f:
+            f.write(b"DATA")
+        with open(path, "wb") as f:
+            f.write(god_package_header(title_id, media_id, name))
+        return path
+
+    def test_writes_an_icon_another_console_found_first(self):
+        # Two consoles want SSX's icon: the one that asks later (after a game
+        # no site has one for) finds it known already, and still gets the
+        # push that writes it. Each console's header is kept as its own.
+        self.add_iso("SSX.iso", 0x55ABAB6C, 0x4541096D)
+        self.add_iso("Alpha.iso", 0xAABBCCDD, 0x41560817)
+        other, _ = self.second_console()
+        icon = png()
+        first = self.put_god(self.xbox, 0x4541096D, 0x55ABAB6C, "SSX")
+        second = self.put_god(other, 0x4541096D, 0x55ABAB6C, "SSX (second)")
+        self.put_god(other, 0x41560817, 0xAABBCCDD, "Alpha")
+        headers = {}
+        for path in (first, second):
+            with open(path, "rb") as f:
+                headers[path] = f.read()
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        open(config, "w").close()
+        sites = fake_unity(self, tiles={"4541096D": icon}, slow=4)
+        server, _ = self.run_server("--xbox", "127.0.0.2", "--xbox-images", sites.base, "--config", config)
+        said = self.read_on(server)
+
+        def has_icon(path):
+            with open(path, "rb") as f:
+                return f.read()[0x171A:0x171A + len(icon)] == icon
+        try:
+            self.assertTrue(self.wait_for(lambda: has_icon(first), 45), "".join(said))
+            self.assertTrue(self.wait_for(lambda: has_icon(second), 30), "".join(said))
+            self.assertEqual(len([a for a in sites.asked if "4541096d" in a.lower()]), 1, sites.asked)  # Asked once, by the first.
+        finally:
+            server.kill()
+            server.wait()
+        for path, address in ((first, "127.0.0.1"), (second, "127.0.0.2")):
+            with open(os.path.join(self.tmp.name, "Art", "4541096D", address + "-55ABAB6C.orig"), "rb") as f:
+                self.assertEqual(f.read(), headers[path], address)
+
+    def test_pushes_a_new_game_while_the_icon_sites_are_asked(self):
+        # The icon sites are asked a game at a time once a push is done, so
+        # a game added meanwhile waits for one game's answers at most, not
+        # for all of them.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        for n in range(4):
+            self.add_iso("Game %d.iso" % n, 0x11110001 + n, 0x41560811 + n)
+            self.put_god(self.xbox, 0x41560811 + n, 0x11110001 + n, "Game %d" % n)
+        sites = fake_unity(self, slow=5)  # 10 s a game: two sites, neither has its icon.
+        server, _ = self.run_server("--xbox-images", sites.base)
+        said = self.read_on(server)
+        try:
+            self.assertTrue(self.wait_for(lambda: [a for a in sites.asked if "tile.png" in a], 40), sites.asked)
+            started = time.time()
+            self.add_iso("Gears.iso", 0x2B3C4D5E, 0x4D53082D)
+            self.assertTrue(self.wait_for(lambda: os.path.isdir(os.path.join(self.games, "Gears")), 60), "".join(said))
+            self.assertLess(time.time() - started, 25)  # Settled after 10 s; all four games' answers took 40 s.
+        finally:
+            server.kill()
+            server.wait()
+
+    def test_asks_the_icon_sites_once_the_push_is_done(self):
+        # The icon sites can be slow to answer (or not answer at all): a push
+        # never waits for them while it holds the console's FTP, so a game
+        # started on the dashboard meanwhile starts at once. They're asked
+        # once it's done, only for what it wanted (a package without an icon,
+        # not a signed one), and the icon goes in on the next push.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("SSX.iso", 0x55ABAB6C, 0x4541096D)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        icon = png()
+        sites = fake_unity(self, tiles={"4541096D": icon, "4D5307F1": png()})
+        aurora = AuroraWeb()
+        self.addCleanup(aurora.close)
+        self.web = free_port()
+        server, _ = self.run_server("--web-port", str(self.web), "--aurora-web-port", str(aurora.port), "--installed-every", "1",
+                                    "--xbox-images", sites.base)
+        try:
+            self.assertTrue(self.wait_for(lambda: {g["name"]: g for g in self.json("GET", "/api/games")["games"]}.get("Halo 3", {}).get("tiles") == ["127.0.0.1"], 20))
+            self.assertEqual(sites.asked, [])
+            # Then SSX is copied to it without its icon (as while the sites
+            # were down), and Fable II as a signed package.
+            sites.slow = 8
+            content = os.path.join(self.xbox, "Hdd1", "Content", "0000000000000000")
+            for title, media, header in (("4D5307F1", "22223333", god_package_header(0x4D5307F1, 0x22223333, "Fable II", signed=True)),
+                                         ("4541096D", "55ABAB6C", god_package_header(0x4541096D, 0x55ABAB6C, "SSX"))):
+                path = os.path.join(content, title, "00007000", media)
+                os.makedirs(path + ".data")
+                with open(os.path.join(path + ".data", "Data0000"), "wb") as f:
+                    f.write(b"DATA")
+                with open(path + ".new", "wb") as f:
+                    f.write(header)
+                os.replace(path + ".new", path)
+            ssx = os.path.join(content, "4541096D", "00007000", "55ABAB6C")
+            self.assertTrue(self.wait_for(lambda: [a for a in sites.asked if "tile.png" in a], 30))
+            started = time.time()
+            self.assertEqual(self.json("POST", "/api/play", {"game": "Halo 3", "console": "127.0.0.1"}), {"ok": True})
+            self.assertLess(time.time() - started, 4)
+            self.assertEqual(len(aurora.launched), 1)
+
+            def has_icon():
+                with open(ssx, "rb") as f:
+                    return f.read()[0x171A:0x171A + len(icon)] == icon
+            self.assertTrue(self.wait_for(has_icon, 30))
+            self.assertEqual([a for a in sites.asked if "4d5307f1" in a.lower()], [])
+        finally:
+            server.kill()
+            server.communicate()
 
     def test_takes_the_ftp_password_from_the_environment(self):
         # The Docker image passes the password this way.
@@ -1082,7 +1645,7 @@ class Push(ServerTest):
         port = free_port()
         server = subprocess.Popen([SERVER, self.isos, "--port", str(port), "--xbox", xbox, "--web-port", "0"] + ([] if auto_profiles else ["--no-auto-profiles"]) + [
                                    "--ftp-port", str(ftp_port or self.ftp.server_address[1]),
-                                   "--launcher", self.launcher, "--boot", self.boot, "--xboxunity", ""] + list(options),
+                                   "--launcher", self.launcher, "--boot", self.boot, "--xboxunity", "", "--xbox-images", ""] + list(options),
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return server, port
 
@@ -1209,6 +1772,33 @@ class Push(ServerTest):
         self.assertNotIn("NetISO Sync to this build", out)
         self.assertEqual([p for p in self.ftp.stored if "Sync" in p], [])
 
+    def test_a_tile_s_launcher_matches_no_title_update_of_its_game(self):
+        # A title update is made for its game's default.xex at the version it
+        # updates (and named by it, tu00000005_...): a launcher with the game's
+        # version got it applied too, and the console wouldn't start it
+        # ("Version Mismatch": FIFA 14's Title update 6, base version 5).
+        game = struct.pack(">IIIIBBBBI", 0x7F17A96F, 5, 5, 0x454109C3, 0, 0, 1, 1, 0)
+        write_iso(os.path.join(self.isos, "Fifa 14.iso"), {"default.xex": xex(game)})
+        self.push()
+        path = os.path.join(self.games, "Fifa 14", "default.xex")
+        with open(path, "rb") as f:
+            launcher = f.read()
+        media, version, base, title = xex_info(launcher)
+        # Still the game for Aurora (its Title ID and Media ID), at a version no update is for.
+        self.assertEqual((title, media), (0x454109C3, 0x7F17A96F))
+        self.assertNotIn(5, (version, base))
+        self.assertEqual((version, base), (LAUNCHER_VERSION, LAUNCHER_VERSION))
+        stored, computed = header_digest(launcher)
+        self.assertEqual(stored, computed)
+        # A launcher an older server wrote with the game's version gets this one.
+        at = launcher.index(tile_info(0x7F17A96F, 0x454109C3))
+        older = launcher[:at] + game + launcher[at + len(game):]
+        with open(path, "wb") as f:
+            f.write(older)
+        self.assertIn("Updated the launcher in Fifa 14.", self.push())
+        with open(path, "rb") as f:
+            self.assertEqual(xex_info(f.read()), (0x7F17A96F, LAUNCHER_VERSION, LAUNCHER_VERSION, 0x454109C3))
+
     def test_moves_game_folders_from_before_to_the_shared_helper(self):
         # A folder from before: the full launcher with the game's IDs, and its own helper.
         folder = os.path.join(self.games, "Halo 3")
@@ -1228,7 +1818,7 @@ class Push(ServerTest):
         with open(os.path.join(folder, "default.xex"), "rb") as f:
             launcher = f.read()
         self.assertIn(b"LAUNCHER CODE", launcher)
-        self.assertIn(execution_info(0x1A2B3C4D, 0x4D5307E6), launcher)
+        self.assertIn(tile_info(0x1A2B3C4D, 0x4D5307E6), launcher)
         with open(os.path.join(self.app, "boot.xex"), "rb") as f:
             self.assertEqual(f.read(), b"BOOT HELPER")
         self.assertIn("1 kept (0 updated)", self.push())
@@ -1794,6 +2384,116 @@ class Push(ServerTest):
         self.assertEqual(read("4D5307E6_00000006", "GC4D5307E6.asset"), placeholder)  # Other titles: Aurora's.
         out = self.push()
         self.assertNotIn("cover art to Aurora", out)
+
+    def test_gives_aurora_the_games_own_base_version(self):
+        # Aurora keeps the launcher's version (LauncherVersion) as the tile's
+        # base version and so lists none of its title updates: the script that
+        # runs as Aurora starts puts back the base version of the game's own
+        # updates, for tiles only.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.push()
+        online = os.path.join(self.xbox, "Hdd1", "Apps", "Aurora", "User", "Scripts", "Content", "Filters", "NetDiscOnline.lua")
+        self.assertTrue(os.path.exists(online))
+        if not LUA:
+            return
+        check = os.path.join(self.tmp.name, "base.lua")
+        with open(check, "w") as f:
+            f.write(r"""
+local done = {}
+FileSystem = { FileExists = function() return false end, DeleteFile = function() end, WriteFile = function() end }
+GameListFilterCategories = { User = {} }
+Sql = {
+   ExecuteFetchRows = function(query)
+      if string.find(query, 'BaseVersion = 2147483647', 1, true) then return {
+         { Id = 7, Directory = '\\netdisc360\\games\\call of duty mw2', TitleId = 1096157207, MediaId = 747373159 },
+         { Id = '8', Directory = 'Hdd1:\\NetDisc360\\Games\\FIFA 14', TitleId = 1161890200, MediaId = -100 },
+         { Id = 9, Directory = '\\netdisc360\\games\\no updates', TitleId = 1, MediaId = 2 },
+         { Id = 10, Directory = '\\games\\call of duty mw2', TitleId = 1096157207, MediaId = 747373159 } } end
+      if string.find(query, 'FROM TitleUpdates', 1, true) then return {
+         { TitleId = 1096157207, MediaId = 747373159, BaseVersion = 10 },
+         { TitleId = '1096157207', MediaId = '747373159', BaseVersion = 12 },
+         { TitleId = 1161890200, MediaId = -100, BaseVersion = 5 },
+         { TitleId = 1, MediaId = 2, BaseVersion = 2147483647 } } end
+      return {}
+   end,
+   Execute = function(query) if string.find(query, 'BaseVersion', 1, true) then table.insert(done, query) end return true end }
+dofile(%r)
+assert(#done == 2, #done)
+assert(done[1] == 'UPDATE ContentItems SET BaseVersion = 10 WHERE Id = 7', done[1])
+assert(done[2] == 'UPDATE ContentItems SET BaseVersion = 5 WHERE Id = 8', done[2])
+print('lua ok')
+""" % online)
+        result = subprocess.run([LUA, check], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "lua ok", result.stderr)
+
+    def test_puts_on_the_title_update_aurora_has_a_copy_of(self):
+        # Aurora may list an update twice: in the place the console reads it
+        # from (a TU_ file in Hdd1:\\Cache, a tu file in the game's 000B0000)
+        # and in another, and only one may have a copy in its store. As it
+        # starts the game it puts the one on back from its store in that
+        # entry's place and deletes the rest (MW2 on COD: on in 000B0000, where
+        # the console doesn't read a TU_ file; the Cache entry had no copy).
+        # The script that runs as Aurora starts puts on the entry in the
+        # console's place and gives it the copy.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.push()
+        online = os.path.join(self.xbox, "Hdd1", "Apps", "Aurora", "User", "Scripts", "Content", "Filters", "NetDiscOnline.lua")
+        self.assertTrue(os.path.exists(online))
+        if not lupa:
+            return
+        content, settings = os.path.join(self.tmp.name, "content.db"), os.path.join(self.tmp.name, "settings.db")
+        for name, table in ((content, AURORA_TU_TABLES[0]), (settings, AURORA_TU_TABLES[1])):
+            with contextlib.closing(sqlite3.connect(name)) as db:
+                db.execute(table)
+        mw2 = "\\Content\\0000000000000000\\41560817\\000B0000\\"
+        rows = (
+            (2, "TU_10LC20N", mw2, 0x41560817, "ED9F", "Game:\\Data\\mw2"),      # On, but the console doesn't read it there.
+            (3, "TU_10LC20N", "\\Cache\\", 0x41560817, "ED9F", ""),              # Goes on, with 2's copy.
+            (4, "tu00000005_00000000", "\\Cache\\", 0x45410950, "FF01", None),    # On, no copy...
+            (5, "tu00000005_00000000", "\\Content\\0000000000000000\\45410950\\000B0000\\", 0x45410950, "FF01", "Game:\\Data\\fifa"),  # ...goes on.
+            (6, "TU_ONLY", "\\Cache\\", 0x4D5307E6, "AB12", None),              # One entry only: stays on as it is.
+            (7, "TU_GOOD", "\\Cache\\", 0x4D5307E7, "CD34", "Game:\\Data\\y"))  # Already right.
+        with contextlib.closing(sqlite3.connect(content)) as db, db:
+            for row in rows:
+                db.execute("INSERT INTO TitleUpdates (Id, FileName, LiveDeviceId, LivePath, TitleId, MediaId, Hash, BackupPath) VALUES (?, ?, 'dev', ?, ?, ?, ?, ?)",
+                           (row[0], row[1], row[2], row[3], 0x2C8C0267, row[4], row[5]))
+        with contextlib.closing(sqlite3.connect(settings)) as db, db:
+            db.execute("INSERT INTO ActiveTitleUpdates (TitleUpdateId) VALUES (2), (4), (6), (7)")
+        run_aurora_script(online, self.xbox, content, settings)
+        with contextlib.closing(sqlite3.connect(settings)) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT TitleUpdateId FROM ActiveTitleUpdates ORDER BY TitleUpdateId")], [3, 5, 6, 7])
+        with contextlib.closing(sqlite3.connect(content)) as db:  # Only the copy is added; no entry goes.
+            self.assertEqual(db.execute("SELECT Id, BackupPath FROM TitleUpdates ORDER BY Id").fetchall(),
+                             [(2, "Game:\\Data\\mw2"), (3, "Game:\\Data\\mw2"), (4, None), (5, "Game:\\Data\\fifa"), (6, None), (7, "Game:\\Data\\y")])
+
+    def test_updates_the_first_netiso_rule_in_aurora(self):
+        # The very first servers ("NetISO for Aurora") counted only \NetISO\:
+        # once the tiles move to \NetDisc360\Games that rule must be replaced too.
+        first = FILTER.replace(b"   return Content.Group == ContentGroup.Xbox360\r\nend\r\n", (
+            "   return Content.Group == ContentGroup.Xbox360 or GameListFilterNetIso(Content)\r\n"
+            "end\r\n"
+            "\r\n"
+            "-- NetISO for Aurora: the game launchers in Hdd1:\\NetISO play retail discs\r\n"
+            "-- from the NetISO server, so they count as Xbox 360 games here. Aurora files\r\n"
+            "-- them as Unsigned because they aren't retail-signed. The NetISO Sync app\r\n"
+            "-- itself stays out.\r\n"
+            "function GameListFilterNetIso(Content)\r\n"
+            "   local directory = '\\\\' .. string.lower(Content.Directory or '')\r\n"
+            "   return string.find(directory, '\\\\netiso\\\\', 1, true) ~= nil and"
+            " string.find(directory, '\\\\netiso\\\\netiso sync', 1, true) == nil\r\n"
+            "end\r\n").encode())
+        self.assertNotEqual(first, FILTER)
+        with open(os.path.join(self.aurora, "FilterFunctions.lua"), "wb") as f:
+            f.write(first)
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        out = self.push()
+        self.assertIn("updated NetDisc360's rule in Aurora's Xbox 360 category", out)
+        with open(os.path.join(self.aurora, "FilterFunctions.lua"), "rb") as f:
+            edited = f.read()
+        self.assertIn(b"netdisc360\\\\games", edited)
+        self.assertNotIn(b"NetISO for Aurora", edited)
+        self.assertTrue(edited.endswith(FILTER[FILTER.index(b"function GameListFilterXBLA"):]) if b"function GameListFilterXBLA" in FILTER else True)
+        self.assertFalse(os.path.exists(os.path.join(self.aurora, "FilterFunctions.lua.before-netiso")))  # No new backup.
 
     def test_hides_install_discs_in_aurora(self):
         filters = os.path.join(self.xbox, "Hdd1", "Apps", "Aurora", "User", "Scripts", "Content", "Filters")
@@ -2615,6 +3315,17 @@ print('lua ok')
         self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 127.0.0.9, this computer's address before; it names 127.0.0.1 now", out)
         with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
             self.assertEqual(f.read(), "; NetDisc360.xex\r\nwait = 90\r\nServer = 127.0.0.1:4323\r\n")
+        # The example NetDisc360.ini from the release, not filled in yet:
+        # its placeholder gets this computer's address too.
+        with open(os.path.join(ROOT, "store", "NetDisc360.ini"), newline="") as f:
+            example = f.read()
+        self.assertIn("server=192.168.1.1", example)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), "w", newline="") as f:
+            f.write(example)
+        out = self.push(extra=["--config", config])
+        self.assertIn("its NetDisc360.ini (/Usb0/Plugins/NetDisc360.ini) named 192.168.1.1, the example address it came with; it names 127.0.0.1 now", out)
+        with open(os.path.join(usb, "Plugins", "NetDisc360.ini"), newline="") as f:
+            self.assertEqual(f.read(), example.replace("server=192.168.1.1", "server=127.0.0.1"))
         os.remove(os.path.join(usb, "Plugins", "NetDisc360.ini"))
         with open(os.path.join(usb, "launch.ini"), "w") as f:
             f.write("[Paths]\nDefault = Hdd:\\Apps\\Aurora\\Aurora.xex\n[Plugins]\nplugin1 = Usb:\\Plugins\\NetISO.xex\n")
@@ -3962,6 +4673,54 @@ print('lua ok')
         self.assertIn("Xbox 127.0.0.1: back in Aurora after the game started from the dashboard (its FTP server answers).", out)
         self.assertIn("what's installed on it changed; its game folders are written again.", out)
 
+    def test_backs_up_the_saves_of_an_installed_game_started_from_the_dashboard(self):
+        # Its end shows by Aurora's FTP server answering again (FollowLaunch):
+        # then its saves are backed up, as after a game NetISO served,
+        # save_delay seconds later (3 s here). The look at whether saves
+        # follow waits for that, so they aren't backed up twice.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Skate 3.iso", 0x5C087C2C, 0x454108E6)
+        self.install("Games/Halo 3", 0x1A2B3C4D, 0x4D5307E6)
+        save = os.path.join(self.xbox, "Hdd1", "Content", "E0000123456789AB", "4D5307E6", "00000001", "Campaign")
+        os.makedirs(os.path.dirname(save))
+        with open(save, "wb") as f:
+            f.write(b"halo save 1")
+        config = os.path.join(self.tmp.name, "netdisc.ini")
+        with open(config, "w") as f:
+            f.write("[Server]\nsave_delay=3\n")
+        saves = os.path.join(self.tmp.name, "Saves")
+        aurora = AuroraWeb()
+        self.web = free_port()
+        server, _ = self.run_server("--web-port", str(self.web), "--aurora-web-port", str(aurora.port), "--config", config)
+
+        def backed_up(data):
+            return any(files.get("E0000123456789AB/Campaign") == data for _, _, files in read_backups(saves))
+        try:
+            self.assertTrue(self.wait_for(lambda: self.ftp.scans, 15))
+            # Never backed up: backed up as it's seen.
+            self.assertTrue(self.wait_for(lambda: backed_up(b"halo save 1"), 30))
+            self.assertEqual(self.json("POST", "/api/play", {"game": "Halo 3", "console": "127.0.0.1"}), {"ok": True})
+            # The game runs, so Aurora's FTP server is gone; it saves.
+            port = self.ftp.server_address[1]
+            self.ftp.shutdown()
+            self.ftp.server_close()
+            with open(save, "wb") as f:
+                f.write(b"halo save 2, level 9")
+            # Longer than its first look (5 s; a refused connection takes Windows a while).
+            time.sleep(10)
+            # Back in Aurora.
+            self.ftp = aurora_ftp.Server(self.xbox, port)
+            threading.Thread(target=self.ftp.serve_forever, daemon=True).start()
+            self.assertTrue(self.wait_for(lambda: backed_up(b"halo save 2, level 9"), 40))
+        finally:
+            aurora.close()
+            server.kill()
+            out = server.communicate()[0]
+        self.assertIn("Xbox 127.0.0.1: back in Aurora after the game started from the dashboard (its FTP server answers).", out)
+        self.assertIn("Xbox 127.0.0.1: backed up the saves of Halo 3", out)
+        # By the backup after the game, not the look for changed saves.
+        self.assertNotIn("changed since their last backup", out)
+
     def test_starts_the_tile_when_aurora_can_t_start_the_installed_copy(self):
         # Aurora's web server starts games on the hard drive only: a copy
         # installed on a USB drive leaves the start to the tile, and a copy on
@@ -4016,10 +4775,13 @@ class DashboardTest(ServerTest):
     def start(self, *extra):
         super().start("--config", self.config, *extra)
 
-    def restart(self, *extra):
+    def restart(self, *extra, between=None):
+        """between: called while the server is stopped (what changes meanwhile)."""
         self.server.kill()
         self.server.wait()
         self.server.stdout.close()
+        if between:
+            between()
         self.start(*extra)
 
 
@@ -4371,7 +5133,7 @@ class Dashboard(DashboardTest):
         self.assertIn(held, [b["name"] for b in self.json("GET", "/api/saves")["saves"]])
         with zipfile.ZipFile(os.path.join(saves, held)) as z:
             self.assertEqual(z.read("E0000123456789AB/Campaign"), b"halo save 1")
-            self.assertIn(b"held=1\r\n", z.read("save.ini"))
+            self.assertIn(b"held=E0000123456789AB\r\n", z.read("save.ini"))  # Held for the profile asked about.
         # Kept after a restart, and asked once.
         self.restart("--xbox", "127.0.0.2", "--ping", "1", "--ftp-port", str(ftp_port))
         state = self.state_when(lambda s: s["consoles"] and s["consoles"][0].get("answers"), 20)
@@ -4425,7 +5187,7 @@ class Dashboard(DashboardTest):
             ini = z.read("save.ini")
             self.assertEqual(z.read("E0000123456789AB/Campaign"), b"halo save 1")
         self.assertIn(("restored_from=%s\r\n" % held).encode(), ini)
-        self.assertNotIn(b"held=1", ini)
+        self.assertNotIn(b"held=", ini)
         time.sleep(3)
         with open(save, "rb") as f:
             self.assertEqual(f.read(), b"halo save 1")
@@ -4458,6 +5220,1022 @@ class Dashboard(DashboardTest):
             time.sleep(0.2)
         with open(save, "rb") as f:
             self.assertEqual(f.read(), b"halo save 2")
+
+    def wait(self, condition, seconds):
+        deadline = time.time() + seconds
+        while not condition() and time.time() < deadline:
+            time.sleep(0.2)
+        return condition()
+
+    def save_ftp(self, xbox):
+        """Aurora's FTP and web servers on the console 127.0.0.2, its drive in xbox:
+        the FTP server, and the options that point the server at them. (Without a
+        web server, asking it for the signed-in profiles takes seconds here.)"""
+        ftp_port = free_port()
+        ftp = aurora_ftp.Server(xbox, ftp_port, host="127.0.0.2")
+        threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        self.addCleanup(ftp.server_close)
+        self.addCleanup(ftp.shutdown)
+        aurora = AuroraWeb(host="127.0.0.2")
+        self.addCleanup(aurora.close)
+        return ftp, ("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port), "--aurora-web-port", str(aurora.port))
+
+    def test_keeping_this_console_s_saves_leaves_the_other_profiles_alone(self):
+        # Marcus played Halo 3 here and on another console, so which to keep
+        # is asked. Ola's saves here are older than the other console's, so
+        # hers come over; keeping this console's for Marcus doesn't take hers back.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        ola = os.path.join(xbox, "Hdd1", "Content", "E00000000000A001", "4D5307E6", "00000001", "Slot")
+        os.makedirs(os.path.dirname(ola))
+        with open(ola, "wb") as f:
+            f.write(b"ola old")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-10-01_10-00-00.zip", {"E00000000000A001/Slot": b"ola old"})
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {"E0000123456789AB/Campaign": b"halo save 2", "E00000000000A001/Slot": b"ola new"})
+        _, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        state = self.state_when(lambda s: s["saveConflicts"], 30)
+        self.assertEqual([c["xuid"] for c in state["saveConflicts"]], ["E0000123456789AB"])
+
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+        self.assertTrue(self.wait(lambda: read(ola) == b"ola new", 10))
+        self.json("POST", "/api/saves/conflict", {"address": "127.0.0.2", "title": "4D5307E6", "xuid": "E0000123456789AB", "keep": "console"})
+        # The copy that makes this console's the newest has only Marcus's saves, and says so.
+        copies = [(ini, files) for _, ini, files in read_backups(saves) if "restored_from=" in ini]
+        self.assertEqual(len(copies), 1)
+        ini, files = copies[0]
+        self.assertEqual(files, {"E0000123456789AB/Campaign": b"halo save 1"})
+        self.assertIn("restored_for=E0000123456789AB\r\n", ini)
+        self.assertNotIn("profile_E00000000000A001", ini)
+        time.sleep(4)  # The follow has looked again since.
+        self.assertEqual((read(save), read(ola)), (b"halo save 1", b"ola new"))
+        self.assertEqual(self.json("GET", "/api/state")["saveConflicts"], [])
+
+    def test_restoring_saves_puts_back_just_those(self):
+        # A game with a file per slot: restoring takes away the slot saved
+        # since, once the saves there now are backed up, and never if they
+        # couldn't be. Ola, whom the backup doesn't have, keeps hers, and her
+        # saves there aren't taken for restored ones. The backup holding the
+        # slot stays, even with one backup kept of each console.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_follow=0\nsave_keep=1\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        slot = os.path.join(os.path.dirname(save), "Slot2")
+        ola = os.path.join(xbox, "Hdd1", "Content", "E00000000000A001", "4D5307E6", "00000001", "Slot")
+        os.makedirs(os.path.dirname(ola))
+        with open(ola, "wb") as f:
+            f.write(b"ola's")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        old = "4D5307E6_2026-11-01_10-00-00.zip"
+        save_backup(saves, old, {"E0000123456789AB/Campaign": b"halo save 0"}, console="127.0.0.2", computer="Old PC")
+        ftp, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        # Never backed up from here: backed up as it's seen.
+        self.assertTrue(self.wait(lambda: len(read_backups(saves)) == 2, 30))
+        with open(slot, "wb") as f:
+            f.write(b"slot two, newer")
+        # The saves there can't be read: nothing changes.
+        ftp.locked.add(os.path.normcase(os.path.abspath(slot)))
+        status, _, data = self.call("POST", "/api/saves/restore", {"name": old, "address": "127.0.0.2"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"backed up first, so nothing was changed", data)
+        self.assertTrue(os.path.exists(slot))
+        ftp.locked.clear()
+        self.assertEqual(self.json("POST", "/api/saves/restore", {"name": old, "address": "127.0.0.2"}), {"ok": True})
+        with open(save, "rb") as f:
+            self.assertEqual(f.read(), b"halo save 0")
+        self.assertFalse(os.path.exists(slot))
+        with open(ola, "rb") as f:
+            self.assertEqual(f.read(), b"ola's")
+        backups = read_backups(saves)
+        # The slot is kept in the backup made first.
+        self.assertTrue(any(files.get("E0000123456789AB/Slot2") == b"slot two, newer" for _, _, files in backups))
+        # What was put back is the newest for Marcus only.
+        ini, files = backups[-1][1:]
+        self.assertIn("restored_from=%s\r\nrestored_for=E0000123456789AB\r\n" % old, ini)
+        self.assertEqual(sorted(files), ["E00000000000A001/Slot", "E0000123456789AB/Campaign"])
+
+    def test_backs_up_saves_that_changed_in_aurora(self):
+        # A game started in Aurora (Games on Demand, or installed) ends unseen
+        # here: this server's games' saves are backed up once the FTP listing
+        # shows they changed (no download), and not again while it doesn't.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_follow=0\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        options = ("--ping", "1") + options
+        self.start(*options)
+
+        def campaigns():
+            return [files.get("E0000123456789AB/Campaign") for _, _, files in read_backups(saves)]
+        # Never backed up: backed up now; the other game isn't this server's.
+        self.assertTrue(self.wait(lambda: campaigns() == [b"halo save 1"], 30))
+        self.assertEqual([name[:8] for name, _, _ in read_backups(saves)], ["4D5307E6"])
+        self.assertIn("listing=", read_backups(saves)[0][1])
+        # Played in Aurora: looked at again (here when backing up is turned on again), it's backed up.
+        with open(save, "wb") as f:
+            f.write(b"halo save 2, level 9")
+        self.json("POST", "/api/settings", {"saveBackup": False})
+        self.json("POST", "/api/settings", {"saveBackup": True})
+        self.assertTrue(self.wait(lambda: campaigns() == [b"halo save 1", b"halo save 2, level 9"], 30))
+        self.assertEqual([e["text"] for e in self.json("GET", "/api/state")["events"]].count("Saves of Halo 3 backed up from 127.0.0.2"), 2)
+        # Unchanged after a restart: its listing is looked at, and nothing is downloaded.
+        looked = len(ftp.log)
+        self.restart(*options)
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(1)
+        self.assertEqual(len(campaigns()), 2)
+        self.assertNotIn("RETR Campaign", ftp.log[looked:])
+        # Changed while this server was off: the newest backup's listing tells.
+        with open(save, "wb") as f:
+            f.write(b"halo save 3, level 12")
+        self.restart(*options)
+        self.assertTrue(self.wait(lambda: campaigns()[-1:] == [b"halo save 3, level 12"], 30))
+        self.assertEqual(len(campaigns()), 3)
+
+    def test_tries_a_failed_save_backup_again_a_little_later(self):
+        # The one more try after a backup that failed comes save_retry seconds
+        # later (a minute; 6 s here), not at once; the look at whether saves
+        # follow waits for it.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_delay=0\nsave_retry=6\n")
+        ftp_port = free_port()
+        aurora = AuroraWeb(host="127.0.0.2")
+        self.addCleanup(aurora.close)
+        self.start("--xbox", "127.0.0.2", "-v", "--ftp-port", str(ftp_port), "--aurora-web-port", str(aurora.port))
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        console = lambda s: [x for x in s["consoles"] if x["address"] == "127.0.0.2"][0]  # noqa: E731
+
+        def log():
+            return json.dumps(self.json("GET", "/api/log?after=0"))
+        with connect_from("127.0.0.2", self.port) as plugin:
+            c = Client.__new__(Client)
+            c.conn = plugin
+            self.assertEqual(c.mount("Halo 3.iso"), 1)
+            self.state_when(lambda s: console(s)["playing"])
+            ftp = aurora_ftp.Server(xbox, ftp_port, host="127.0.0.2")
+            locked = os.path.normcase(os.path.abspath(save))
+            ftp.locked.add(locked)  # Its save can't be read for now.
+            threading.Thread(target=ftp.serve_forever, daemon=True).start()
+            try:
+                # Back in Aurora: the backup fails.
+                self.assertTrue(self.wait(lambda: "tries backing up the saves of Halo 3 again in 6 seconds" in log(), 30))
+                ftp.locked.discard(locked)
+                time.sleep(3)
+                self.assertEqual(log().count("couldn't back up the saves of Halo 3"), 1)
+                self.assertEqual(read_backups(saves), [])
+                self.assertTrue(self.wait(lambda: len(read_backups(saves)) == 1, 15))
+                self.assertEqual(read_backups(saves)[0][2], {"E0000123456789AB/Campaign": b"halo save 1"})
+            finally:
+                ftp.shutdown()
+                ftp.server_close()
+
+    def test_backs_up_and_restores_a_save_file_bigger_than_64_mb(self):
+        # SSX keeps a 106,663,936-byte ghost file in its saves, and its
+        # package header says Title ID 0: its saves still go by their folder.
+        self.add_iso("SSX.iso", 0x11223344, 0x45410950)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_backup=0\n")  # Only what the dashboard asks.
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        folder = os.path.join(xbox, "Hdd1", "Content", "E0000123456789AB", "45410950", "00000001")
+        os.makedirs(folder)
+        ghosts = os.path.join(folder, "ssxvghosts")
+        size = (64 << 20) + 65536
+        with open(ghosts, "wb") as f:
+            f.write(b"CON " + bytes(0x35C) + bytes(4) + b"ghost runs")  # Title ID 0 at 0x360.
+            f.truncate(size)
+        with open(os.path.join(folder, "profile"), "wb") as f:
+            f.write(b"ssx profile")
+        _, options = self.save_ftp(xbox)
+        self.start(*options)
+        self.assertEqual(self.json("POST", "/api/saves/backup", {"address": "127.0.0.2"}), {"ok": True, "made": 1, "same": 0})
+        listed = {b["titleId"]: b for b in self.json("GET", "/api/saves")["saves"]}
+        self.assertEqual((listed["45410950"]["game"], listed["45410950"]["profiles"]), ("SSX", ["Marcus"]))
+        self.assertGreater(listed["45410950"]["size"], size)
+        self.assertEqual(self.json("POST", "/api/saves/backup", {"address": "127.0.0.2"}), {"ok": True, "made": 0, "same": 1})
+        # A lost ghost file comes back whole.
+        os.remove(ghosts)
+        self.assertEqual(self.json("POST", "/api/saves/restore", {"name": listed["45410950"]["name"], "address": "127.0.0.2"}), {"ok": True})
+        self.assertEqual(os.path.getsize(ghosts), size)
+        with open(ghosts, "rb") as f:
+            self.assertEqual(f.read(0x370)[0x364:0x36E], b"ghost runs")
+
+    def test_each_console_keeps_its_own_save_backups(self):
+        # Two consoles play the same game: each one's backups are compared
+        # with and pruned among its own, so neither pushes out the other's.
+        # Those synced from another computer, and old ones that say no
+        # console, are kept to the same number, so they don't pile up.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_backup=0\nsave_keep=2\n")  # Only what the dashboard asks.
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        # The other console's newest are the same as this console's saves.
+        others = ["4D5307E6_2026-11-0%d_10-00-00.zip" % day for day in (1, 2, 3)]
+        for name, data in zip(others, (b"other 1", b"other 2", b"halo save 1")):
+            save_backup(saves, name, {"E0000123456789AB/Campaign": data})
+        old = ["4D5307E6_2026-10-0%d_10-00-00.zip" % day for day in (1, 2, 3)]
+        for day, name in enumerate(old):
+            save_backup(saves, name, {"E0000123456789AB/Campaign": b"old %d" % day}, console=None)
+        _, options = self.save_ftp(xbox)
+        self.start(*options)
+        back_up = lambda: self.json("POST", "/api/saves/backup", {"address": "127.0.0.2"})  # noqa: E731
+        self.assertEqual(back_up(), {"ok": True, "made": 1, "same": 0})
+        self.assertEqual(back_up(), {"ok": True, "made": 0, "same": 1})
+        for data in (b"halo save 22", b"halo save 333"):
+            with open(save, "wb") as f:
+                f.write(data)
+            self.assertEqual(back_up(), {"ok": True, "made": 1, "same": 0})
+        backups = read_backups(saves)
+        self.assertEqual([files["E0000123456789AB/Campaign"] for _, ini, files in backups if "console=127.0.0.2\r\n" in ini],
+                         [b"halo save 22", b"halo save 333"])
+        self.assertEqual([name for name, ini, _ in backups if "console=10.10.1.43\r\n" in ini], others[1:])
+        self.assertEqual([name for name, ini, _ in backups if "console=" not in ini], old[1:])
+
+    def test_a_waiting_question_keeps_its_save_backups(self):
+        # The backups a question waiting on the dashboard offers stay, however
+        # few are kept, and can't be deleted until it's answered. Here the
+        # other console's newer backup has only Ola's saves, so with one kept
+        # of each console, Marcus's from there would go.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_keep=1\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        other = "4D5307E6_2026-11-01_10-00-00.zip"
+        save_backup(saves, other, {"E0000123456789AB/Campaign": b"halo save 2"})
+        save_backup(saves, "4D5307E6_2026-11-02_10-00-00.zip", {"E00000000000A001/Slot": b"ola's"})
+        _, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        question = self.state_when(lambda s: s["saveConflicts"], 30)["saveConflicts"][0]
+        self.assertEqual(question["newest"], other)
+        first = question["held"]
+        self.assertTrue(os.path.exists(os.path.join(saves, other)))
+        # Backed up twice more here: the question offers the latest of them.
+        for data in (b"halo save 22", b"halo save 333"):
+            with open(save, "wb") as f:
+                f.write(data)
+            self.json("POST", "/api/saves/backup", {"address": "127.0.0.2"})
+        held = self.json("GET", "/api/state")["saveConflicts"][0]["held"]
+        backups = {name: files for name, _, files in read_backups(saves)}
+        self.assertEqual(backups[held], {"E0000123456789AB/Campaign": b"halo save 333"})
+        self.assertIn(other, backups)
+        self.assertNotIn(first, backups)  # No longer offered, so kept as any other.
+        for name in (held, other):
+            status, _, data = self.call("POST", "/api/saves/delete", {"name": name})
+            self.assertEqual(status, 400)
+            self.assertIn(b"Choose which of E0000123456789AB's saves of Halo 3 to keep first", data)
+            self.assertTrue(os.path.exists(os.path.join(saves, name)))
+        # Settled: they can go.
+        self.json("POST", "/api/saves/conflict", {"address": "127.0.0.2", "title": "4D5307E6", "xuid": "E0000123456789AB", "keep": "other"})
+        self.assertEqual(self.json("POST", "/api/saves/delete", {"name": other}), {"ok": True})
+
+    def asked_then_played_in_aurora(self):
+        """Marcus played Halo 3 here and on another console, so which to keep is
+        asked; then Marcus and Ola play on here in Aurora before the answer.
+        Their save files here, the Saves folder and the backup made of them."""
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        ola = os.path.join(xbox, "Hdd1", "Content", "E00000000000A001", "4D5307E6", "00000001", "Slot")
+        os.makedirs(os.path.dirname(ola))
+        with open(ola, "wb") as f:
+            f.write(b"ola 1")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {"E0000123456789AB/Campaign": b"halo save 2", "E00000000000A001/Slot": b"ola 1"})
+        _, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        self.state_when(lambda s: s["saveConflicts"], 30)
+        with open(save, "wb") as f:
+            f.write(b"halo save 1, then more")
+        with open(ola, "wb") as f:
+            f.write(b"ola 2, further")
+        # Looked at again (as every 10 minutes): the saves changed, so they're backed up.
+        self.json("POST", "/api/settings", {"saveBackup": False})
+        self.json("POST", "/api/settings", {"saveBackup": True})
+
+        def latest():
+            return [(name, ini) for name, ini, files in read_backups(saves) if files.get("E0000123456789AB/Campaign") == b"halo save 1, then more"]
+        self.assertTrue(self.wait(latest, 30))
+        name, ini = latest()[0]
+        # Held for Marcus alone, and the question offers them now.
+        self.assertIn("held=E0000123456789AB\r\n", ini)
+        state = self.state_when(lambda s: s["saveConflicts"] and s["saveConflicts"][0]["held"] == name, 10)
+        self.assertEqual([c["held"] for c in state["saveConflicts"]], [name])
+        # Nothing goes back meanwhile: Ola's are her newest, Marcus's wait for the answer.
+        time.sleep(3)
+
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+        self.assertEqual((read(save), read(ola)), (b"halo save 1, then more", b"ola 2, further"))
+        return save, ola, saves, name
+
+    def test_keeping_this_console_s_saves_keeps_what_it_played_since(self):
+        save, ola, saves, latest = self.asked_then_played_in_aurora()
+        self.json("POST", "/api/saves/conflict", {"address": "127.0.0.2", "title": "4D5307E6", "xuid": "E0000123456789AB", "keep": "console"})
+        copies = [ini for _, ini, _ in read_backups(saves) if "restored_from=" in ini]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("restored_from=%s\r\n" % latest, copies[0])
+        time.sleep(4)  # The follow has looked again since.
+        for path, data in ((save, b"halo save 1, then more"), (ola, b"ola 2, further")):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), data)
+
+    def test_taking_the_other_console_s_saves_sticks(self):
+        save, ola, saves, latest = self.asked_then_played_in_aurora()
+        self.json("POST", "/api/saves/conflict", {"address": "127.0.0.2", "title": "4D5307E6", "xuid": "E0000123456789AB", "keep": "other"})
+        time.sleep(4)  # The follow has looked again since.
+        for path, data in ((save, b"halo save 2"), (ola, b"ola 2, further")):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), data)
+        # What it played since is kept, in the backup the log names.
+        log = json.dumps(self.json("GET", "/api/log?after=0"))
+        self.assertIn("put the saves of Halo 3 from 10.10.1.43@Laptop on it, as chosen (its own are kept in %s)." % latest, log)
+        self.assertTrue(os.path.exists(os.path.join(saves, latest)))
+        self.assertEqual(self.json("GET", "/api/state")["saveConflicts"], [])
+
+    def test_a_game_whose_saves_can_t_be_backed_up_holds_up_no_other(self):
+        # A save file the console won't hand out: that game's backup fails,
+        # and is tried again only once its saves change (or an hour later),
+        # not at each look; the other games' saves are still backed up.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Skate 3.iso", 0x5C087C2C, 0x5841F00D)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        skate = os.path.join(xbox, "Hdd1", "Content", "E0000123456789AB", "5841F00D", "00000001", "Career")
+        os.makedirs(os.path.dirname(skate))
+        with open(skate, "wb") as f:
+            f.write(b"skate career")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        locked = os.path.normcase(os.path.abspath(save))
+        ftp.locked.add(locked)
+        self.start("--ping", "1", *options)
+
+        def backed_up(title):
+            return [files for name, _, files in read_backups(saves) if name.startswith(title)]
+
+        def log():
+            return json.dumps(self.json("GET", "/api/log?after=0"))
+        # Halo 3 comes first, and fails; Skate 3 is backed up all the same.
+        self.assertTrue(self.wait(lambda: backed_up("5841F00D"), 30))
+        self.assertEqual(log().count("couldn't back up the saves of Halo 3"), 1)
+        # Looked at again with its saves as they were: not tried again.
+        looked, tried = len(ftp.log), ftp.log.count("RETR Campaign")
+        self.json("POST", "/api/settings", {"saveBackup": False})
+        self.json("POST", "/api/settings", {"saveBackup": True})
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(2)
+        self.assertEqual(ftp.log.count("RETR Campaign"), tried)
+        self.assertEqual(log().count("couldn't back up the saves of Halo 3"), 1)
+        self.assertEqual(backed_up("4D5307E6"), [])
+        # Its saves changed (and can be read now): backed up at the next look.
+        ftp.locked.discard(locked)
+        with open(save, "wb") as f:
+            f.write(b"halo save 2, level 9")
+        self.json("POST", "/api/settings", {"saveBackup": False})
+        self.json("POST", "/api/settings", {"saveBackup": True})
+        self.assertTrue(self.wait(lambda: backed_up("4D5307E6") == [{"E0000123456789AB/Campaign": b"halo save 2, level 9"}], 30))
+
+    def test_backs_up_a_game_s_saves_once_after_it_ends(self):
+        # Back in Aurora after a game, its saves are backed up save_delay
+        # seconds later (3 s here). The look at whether saves follow waits for
+        # that backup, so it doesn't back them up at once as well.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_delay=3\n")
+        ftp_port = free_port()
+        aurora = AuroraWeb(host="127.0.0.2")
+        self.addCleanup(aurora.close)
+        self.start("--xbox", "127.0.0.2", "-v", "--ftp-port", str(ftp_port), "--aurora-web-port", str(aurora.port))
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        console = lambda s: [x for x in s["consoles"] if x["address"] == "127.0.0.2"][0]  # noqa: E731
+        with connect_from("127.0.0.2", self.port) as plugin:
+            c = Client.__new__(Client)
+            c.conn = plugin
+            self.assertEqual(c.mount("Halo 3.iso"), 1)
+            self.state_when(lambda s: console(s)["playing"])
+            ftp = aurora_ftp.Server(xbox, ftp_port, host="127.0.0.2")
+            threading.Thread(target=ftp.serve_forever, daemon=True).start()
+            try:
+                self.assertTrue(self.wait(lambda: len(read_backups(saves)) == 1, 30))
+                time.sleep(4)  # The look at the saves since.
+                lines = [line["text"] for line in self.json("GET", "/api/log?after=0")["lines"]]
+            finally:
+                ftp.shutdown()
+                ftp.server_close()
+        self.assertEqual(sum("backed up the saves of Halo 3" in line for line in lines), 1, lines)
+        self.assertEqual([line for line in lines if "have no backup yet" in line or "changed since their last backup" in line], [])
+        self.assertEqual(len(read_backups(saves)), 1)
+        # Downloaded for the backup, and once more by the look that compares them.
+        self.assertLessEqual(ftp.log.count("RETR Campaign"), 2)
+
+    def test_leaves_the_saves_alone_while_the_party_wheel_shows(self):
+        # The party wheel's own FTP server shows only the offline profiles:
+        # saves aren't looked at (nor backed up without the others) through it.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_backup=0\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        self.party_text("127.0.0.2")  # Its wheel app waits on the server: it shows the wheel.
+        stop = threading.Event()
+
+        def wheel():
+            while not stop.wait(1):
+                try:
+                    self.party_text("127.0.0.2")
+                except OSError:
+                    pass
+        threading.Thread(target=wheel, daemon=True).start()
+        self.addCleanup(stop.set)
+        looked = len(ftp.log)
+        self.json("POST", "/api/settings", {"saveBackup": True})
+        time.sleep(5)
+        self.assertNotIn("CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001", ftp.log[looked:])
+        self.assertEqual(read_backups(saves), [])
+
+    MARCUS, OLA = "E0000123456789AB", "E00000000000A001"
+
+    def two_save_consoles(self, a_files, b_files):
+        """Consoles A (127.0.0.2) and B (127.0.0.3) with Aurora's FTP and web
+        servers (one port each, as the server asks every console on one),
+        Marcus's and Ola's profiles on both, and files ("<XUID>/<path>" in
+        Hdd1/Content) on each. Their drives, FTP servers and the options that
+        point the server at them."""
+        port = free_port()
+        drives, servers = [], []
+        for host, files in (("127.0.0.2", a_files), ("127.0.0.3", b_files)):
+            root = os.path.join(self.tmp.name, "xbox-" + host)
+            for xuid in (self.MARCUS, self.OLA):
+                os.makedirs(os.path.join(root, "Hdd1", "Content", xuid), exist_ok=True)
+            for path, data in files.items():
+                full = os.path.join(root, "Hdd1", "Content", *path.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as f:
+                    f.write(data)
+            ftp = aurora_ftp.Server(root, port, host=host)
+            threading.Thread(target=ftp.serve_forever, daemon=True).start()
+            self.addCleanup(ftp.server_close)
+            self.addCleanup(ftp.shutdown)
+            self.addCleanup(ftp.gate.set)
+            drives.append(root)
+            servers.append(ftp)
+        web_a = AuroraWeb(host="127.0.0.2")
+        web_b = AuroraWeb(host="127.0.0.3", port=web_a.port)
+        self.addCleanup(web_a.close)
+        self.addCleanup(web_b.close)
+        return drives, servers, ("--xbox", "127.0.0.2", "--xbox", "127.0.0.3", "--ftp-port", str(port), "--aurora-web-port", str(web_a.port))
+
+    def restore_in_background(self, name, address):
+        """Puts backup name back on the console at address, on a thread of its
+        own (its upload may be held at the console); its HTTP status goes in
+        the list returned, once it answers."""
+        answered = []
+
+        def restore():
+            try:
+                answered.append(self.call("POST", "/api/saves/restore", {"name": name, "address": address})[0])
+            except OSError:
+                answered.append(None)  # No answer in time.
+        threading.Thread(target=restore, daemon=True).start()
+        return answered
+
+    def xbox_game(self):
+        """An original Xbox game as its files, Halo - Combat Evolved, to copy to a console."""
+        folder = os.path.join(self.isos, "Halo - Combat Evolved")
+        os.makedirs(os.path.join(folder, "maps"))
+        xbe = bytearray(0x2000)
+        xbe[:4] = b"XBEH"
+        struct.pack_into("<I", xbe, 0x104, 0x10000)          # Base address.
+        struct.pack_into("<I", xbe, 0x118, 0x10000 + 0x1000)  # Certificate.
+        struct.pack_into("<I", xbe, 0x1000 + 8, 0x4D530004)   # Its Title ID.
+        for name, data in (("default.xbe", bytes(xbe)), (os.path.join("maps", "ui.map"), b"ui" * 100)):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(data)
+
+    def test_saves_wait_while_a_game_is_copied_to_the_console(self):
+        # Aurora's FTP server takes one upload at a time. While a game is
+        # copied to the console, a restore is refused and the newest saves
+        # don't follow onto it (they do once the copy is done); a copy asked
+        # for while saves are put back waits for them.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.xbox_game()
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_follow=0\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        os.makedirs(os.path.join(xbox, "Hdd1", "Content", self.OLA))
+        ola = os.path.join(xbox, "Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.OLA + "/Slot": b"ola's"})
+        ftp, options = self.save_ftp(xbox)
+        self.addCleanup(ftp.gate.set)
+        self.start("--ping", "1", *options)
+
+        def mine():
+            return [name for name, ini, _ in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+
+        def stores(since=0):
+            return [line for line in ftp.log[since:] if line.startswith("STOR")]
+
+        def copied():
+            return self.state_when(lambda s: s["installs"] and s["installs"][-1]["state"] not in ("queued", "copying"), 30)["installs"][-1]
+        self.assertTrue(self.wait(mine, 30))  # Marcus's saves there, backed up as they're seen.
+        name = mine()[0]
+        # The copy's first upload is held at the console.
+        ftp.gate.clear()
+        self.json("POST", "/api/copy", {"game": "Halo - Combat Evolved", "address": "127.0.0.2"})
+        self.assertTrue(self.wait(stores, 15))
+        status, _, data = self.call("POST", "/api/saves/restore", {"name": name, "address": "127.0.0.2"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"Something is being copied to it. Try once that's done.", data)
+        self.json("POST", "/api/settings", {"saveFollow": True})
+        time.sleep(4)
+        self.assertFalse(os.path.exists(ola))
+        self.assertEqual(len(stores()), 1)
+        ftp.gate.set()
+        job = copied()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertTrue(self.wait(lambda: os.path.exists(ola), 30))
+        with open(ola, "rb") as f:
+            self.assertEqual(f.read(), b"ola's")
+        time.sleep(2)  # The follow is done with it.
+        # Saves put back first: the copy asked for meanwhile waits for them.
+        os.remove(os.path.join(xbox, "Hdd1", "Games", "Halo - Combat Evolved", "maps", "ui.map"))
+        looked = len(ftp.log)
+        ftp.gate.clear()
+        restored = self.restore_in_background(name, "127.0.0.2")
+        self.assertTrue(self.wait(lambda: stores(looked), 15))
+        self.json("POST", "/api/copy", {"game": "Halo - Combat Evolved", "address": "127.0.0.2"})
+        time.sleep(3)
+        self.assertEqual(stores(looked), ["STOR Campaign"])  # Only the saves put back.
+        ftp.gate.set()
+        self.assertTrue(self.wait(lambda: restored, 15))
+        self.assertEqual(restored, [200])
+        job = copied()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertTrue(os.path.exists(os.path.join(xbox, "Hdd1", "Games", "Halo - Combat Evolved", "maps", "ui.map")))
+
+    def test_the_dashboard_leaves_saves_alone_while_the_party_wheel_shows(self):
+        # The party wheel's own FTP server shows only the guests' profiles: a
+        # backup from it would miss the others, so the dashboard says to go
+        # back to Aurora first.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_backup=0\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.MARCUS + "/Campaign": b"halo save 0"})
+        ftp, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        self.party_text("127.0.0.2")  # Its wheel app waits on the server: it shows the wheel.
+        for path, body in (("/api/saves/backup", {"address": "127.0.0.2"}),
+                           ("/api/saves/restore", {"address": "127.0.0.2", "name": "4D5307E6_2026-11-01_10-00-00.zip"})):
+            status, _, data = self.call("POST", path, body)
+            self.assertEqual(status, 400, path)
+            self.assertIn(b"127.0.0.2 shows the party wheel. Go back to Aurora first.", data)
+        self.assertEqual(len(read_backups(saves)), 1)
+
+    def test_a_busy_console_holds_up_no_other_console_s_saves(self):
+        # The consoles' saves are looked at one after another: one whose FTP
+        # server another session has (here a restore whose upload the console
+        # holds) is passed over until it's free, so the newest saves still
+        # follow onto the next one meanwhile.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_follow=0\n")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.OLA + "/Slot": b"ola's"})
+        (a, b), (ftp_a, _), options = self.two_save_consoles({self.MARCUS + "/4D5307E6/00000001/Campaign": b"halo save 1"}, {})
+        self.start("--ping", "1", *options)
+
+        def mine():
+            return [name for name, ini, _ in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+        self.assertTrue(self.wait(mine, 30))
+        ftp_a.gate.clear()
+        self.restore_in_background(mine()[0], "127.0.0.2")
+        self.assertTrue(self.wait(lambda: any(line.startswith("STOR") for line in ftp_a.log), 15))
+        self.json("POST", "/api/settings", {"saveFollow": True})
+        slot = os.path.join("Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        self.assertTrue(self.wait(lambda: os.path.exists(os.path.join(b, slot)), 8))
+        self.assertFalse(os.path.exists(os.path.join(a, slot)))
+        # A's turn comes once its restore is done.
+        ftp_a.gate.set()
+        self.assertTrue(self.wait(lambda: os.path.exists(os.path.join(a, slot)), 30))
+
+    def test_a_busy_console_holds_up_no_other_console_s_backup_after_a_game(self):
+        # Backups after a game are made one after another too: one for a
+        # console whose FTP server another session has (a restore whose
+        # upload the console holds) waits, and the next console's is made
+        # on time meanwhile.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_delay=2\nsave_follow=0\n")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        old = "4D5307E6_2026-11-01_10-00-00.zip"
+        save_backup(saves, old, {self.MARCUS + "/Campaign": b"halo save 0"})
+        port = free_port()
+        web_a = AuroraWeb(host="127.0.0.2")
+        web_b = AuroraWeb(host="127.0.0.3", port=web_a.port)
+        self.addCleanup(web_a.close)
+        self.addCleanup(web_b.close)
+        servers = {}
+        for host in ("127.0.0.2", "127.0.0.3"):
+            root = os.path.join(self.tmp.name, "xbox-" + host)
+            self.save_console(root)
+            servers[host] = aurora_ftp.Server(root, port, host=host)  # Not answering yet: in a game.
+            self.addCleanup(servers[host].server_close)
+            self.addCleanup(servers[host].shutdown)
+            self.addCleanup(servers[host].gate.set)
+        self.start("-v", "--xbox", "127.0.0.2", "--xbox", "127.0.0.3", "--ftp-port", str(port), "--aurora-web-port", str(web_a.port))
+        console = lambda s, host: next((x for x in s["consoles"] if x["address"] == host), {})  # noqa: E731
+
+        def made(host):
+            return [name for name, ini, _ in read_backups(saves) if "console=%s\r\n" % host in ini]
+        with contextlib.ExitStack() as stack:
+            plugins = {}
+            for host in ("127.0.0.2", "127.0.0.3"):
+                plugins[host] = Client.__new__(Client)
+                plugins[host].conn = stack.enter_context(connect_from(host, self.port))
+            # A is back in Aurora after its game; a restore there holds its
+            # FTP server (its upload held at the console) past A's backup's time.
+            self.assertEqual(plugins["127.0.0.2"].mount("Halo 3.iso"), 1)
+            self.state_when(lambda s: console(s, "127.0.0.2").get("playing"))
+            threading.Thread(target=servers["127.0.0.2"].serve_forever, daemon=True).start()
+            self.state_when(lambda s: console(s, "127.0.0.2").get("inAurora"), 25)
+            servers["127.0.0.2"].gate.clear()
+            self.restore_in_background(old, "127.0.0.2")
+            self.assertTrue(self.wait(lambda: any(line.startswith("STOR") for line in servers["127.0.0.2"].log), 10))
+            # B plays, and is back in Aurora: its backup is made on time.
+            self.assertEqual(plugins["127.0.0.3"].mount("Halo 3.iso"), 1)
+            self.state_when(lambda s: console(s, "127.0.0.3").get("playing"))
+            threading.Thread(target=servers["127.0.0.3"].serve_forever, daemon=True).start()
+            self.state_when(lambda s: console(s, "127.0.0.3").get("inAurora"), 25)
+            self.assertTrue(self.wait(lambda: made("127.0.0.3"), 6))
+            servers["127.0.0.2"].gate.set()
+
+    def test_a_backup_that_names_no_console_asks_before_saves_change(self):
+        # A backup made before backups said which console they came from
+        # (Marcus's Dirt 3 one): a console whose saves differ from it is
+        # asked about, both kept, and nothing is put over the console those
+        # saves match.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        old = "4D5307E6_2026-11-03_21-58-37.zip"
+        save_backup(saves, old, {self.MARCUS + "/ghost": b"ghost A", self.MARCUS + "/profile": b"profile A"}, console=None)
+        folder = self.MARCUS + "/4D5307E6/00000001/"
+        (a, b), (ftp_a, _), options = self.two_save_consoles({folder + "ghost": b"ghost A", folder + "profile": b"profile A"},
+                                                              {folder + "profile": b"profile B, other progress"})
+        self.start("--ping", "1", *options)
+        state = self.state_when(lambda s: s["saveConflicts"], 30)
+        self.assertEqual([[c[k] for k in ("address", "xuid", "newest", "from")] for c in state["saveConflicts"]],
+                         [["127.0.0.3", self.MARCUS, old, ""]])
+        time.sleep(3)  # Each console looked at since.
+        self.assertIn("E0000123456789AB's saves of Halo 3 on 127.0.0.3 differ from the newest from an older backup",
+                      json.dumps(self.json("GET", "/api/state")["events"]))
+        for root, files in ((a, {"ghost": b"ghost A", "profile": b"profile A"}), (b, {"profile": b"profile B, other progress"})):
+            there = os.path.join(root, "Hdd1", "Content", *folder.split("/"))
+            self.assertEqual(sorted(os.listdir(there)), sorted(files))
+            for name, data in files.items():
+                with open(os.path.join(there, name), "rb") as f:
+                    self.assertEqual(f.read(), data)
+        self.assertNotIn("DELE ghost", ftp_a.log)
+        self.assertEqual(len(self.json("GET", "/api/state")["saveConflicts"]), 1)
+
+    def test_saves_put_on_a_console_are_in_its_next_backup(self):
+        # The newest saves go on a console before its other profiles' saves
+        # are backed up, so that backup has them as the console does: after a
+        # restart, they aren't taken for saves played on in Aurora.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        os.remove(save)  # Marcus has no saves of it here.
+        ola = os.path.join(xbox, "Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        os.makedirs(os.path.dirname(ola))
+        with open(ola, "wb") as f:
+            f.write(b"ola's, never backed up")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.MARCUS + "/Campaign": b"halo save 2"})
+        ftp, options = self.save_ftp(xbox)
+        options = ("--ping", "1") + options
+        self.start(*options)
+
+        def mine():
+            return [files for _, ini, files in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+        self.assertTrue(self.wait(lambda: os.path.exists(save) and mine(), 30))
+        time.sleep(2)
+        self.assertEqual(mine(), [{self.MARCUS + "/Campaign": b"halo save 2", self.OLA + "/Slot": b"ola's, never backed up"}])
+        looked = len(ftp.log)
+        self.restart(*options)
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(2)
+        self.assertEqual(len(mine()), 1)
+        self.assertNotIn("changed since their last backup", json.dumps(self.json("GET", "/api/log?after=0")))
+
+    def test_saves_are_downloaded_once_to_back_them_up_and_compare(self):
+        # A game's saves with no backup yet are backed up as they're seen, and
+        # that backup is all there is to compare them with: they aren't
+        # downloaded again. Nor when looked at again unchanged (here when
+        # backing up is turned on again): they're as in that backup.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        self.start("--ping", "1", *options)
+        self.assertTrue(self.wait(lambda: len(read_backups(saves)) == 1, 30))
+        time.sleep(3)  # The look at whether saves follow, since.
+        self.assertEqual(ftp.log.count("RETR Campaign"), 1)
+        looked = len(ftp.log)
+        self.json("POST", "/api/settings", {"saveBackup": False})
+        self.json("POST", "/api/settings", {"saveBackup": True})
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(2)
+        self.assertEqual(ftp.log.count("RETR Campaign"), 1)
+        self.assertEqual(len(read_backups(saves)), 1)
+
+    def test_a_restart_downloads_no_saves_that_already_followed(self):
+        # What was checked of each console's saves is kept next to the
+        # settings (save-followed.ini): after a restart, saves that haven't
+        # changed since aren't downloaded again to compare.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        os.remove(save)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.MARCUS + "/Campaign": b"halo save 2"})
+        ftp, options = self.save_ftp(xbox)
+        options = ("--ping", "1") + options
+        self.start(*options)
+        self.assertTrue(self.wait(lambda: os.path.exists(save), 30))
+        followed = os.path.join(os.path.dirname(self.config), "save-followed.ini")
+        self.assertTrue(self.wait(lambda: os.path.exists(followed), 10))
+        time.sleep(2)
+        looked = len(ftp.log)
+        self.restart(*options)
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(3)
+        self.assertEqual([line for line in ftp.log[looked:] if line.startswith("RETR")], [])
+        # Turning saves following on again looks at them anew.
+        self.json("POST", "/api/settings", {"saveFollow": False})
+        self.json("POST", "/api/settings", {"saveFollow": True})
+        self.assertTrue(self.wait(lambda: "RETR Campaign" in ftp.log[looked:], 30))
+
+    def test_the_question_about_saves_says_both_are_kept(self):
+        # Also true when the two never matched (a console's saves never backed
+        # up before), and for a backup that doesn't say where it came from.
+        self.start()
+        page = gzip.decompress(self.call("GET", "/")[2]).decode("utf-8")
+        self.assertNotIn("since they last matched", page)
+        self.assertIn("'Both are kept: the saves on ' + c.address + ' differ from the newest from ' + placeText(c.from) + '.'", page)
+        if NODE:
+            place = re.search(r"\nfunction placeText\(from\) \{.*?\n\}", page, re.S).group(0)
+            script = "const S = {sync: {name: 'Desk'}};" + place + \
+                "console.log(JSON.stringify([placeText(''), placeText('10.10.1.43@Laptop'), placeText('10.10.1.42@Desk')]));"
+            out = subprocess.run([NODE, "-e", script], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(json.loads(out), ["an older backup", "10.10.1.43 on Laptop", "10.10.1.42"])
+
+    def test_saves_that_look_as_backed_up_are_downloaded_before_others_go_over_them(self):
+        # A listing is the files' sizes and times to the minute, so saves
+        # written again as big within that minute look as they did when
+        # backed up. That tells there's nothing to do, but before the newest
+        # saves (here from another console) go over them, they're downloaded
+        # and compared: these are in no backup, so they're backed up and the
+        # dashboard asks which to keep.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        folder = self.MARCUS + "/4D5307E6/00000001/"
+        (a, b), (ftp_a, _), options = self.two_save_consoles({folder + "Campaign": b"halo save 1"}, {})
+        self.start("--ping", "1", *options)
+        camp_a, camp_b = (os.path.join(root, "Hdd1", "Content", *folder.split("/"), "Campaign") for root in (a, b))
+        self.assertTrue(self.wait(lambda: os.path.exists(camp_b), 40))  # A's saves followed onto B.
+        time.sleep(3)
+        was = os.stat(camp_a)
+        with open(camp_a, "wb") as f:
+            f.write(b"halo save X")
+        os.utime(camp_a, ns=(was.st_atime_ns, was.st_mtime_ns))
+        with open(camp_b, "wb") as f:
+            f.write(b"halo save 2")
+        later = time.time() + 180
+        os.utime(camp_b, (later, later))
+        looked = len(ftp_a.log)
+        self.json("POST", "/api/settings", {"saveFollow": False})
+        self.json("POST", "/api/settings", {"saveFollow": True})
+        state = self.state_when(lambda s: s["saveConflicts"], 40)
+        self.assertEqual([[c[k] for k in ("address", "xuid")] for c in state["saveConflicts"]], [["127.0.0.2", self.MARCUS]])
+        with open(camp_a, "rb") as f:
+            self.assertEqual(f.read(), b"halo save X")
+        self.assertTrue(any(files.get(self.MARCUS + "/Campaign") == b"halo save X" for _, _, files in read_backups(saves)))
+        self.assertNotIn("STOR Campaign", ftp_a.log[looked:])
+
+    def test_a_backup_that_comes_in_with_an_older_name_brings_its_saves_after_a_restart(self):
+        # A backup synced from a laptop can be named older than the game's
+        # newest here. What was checked of a console, kept over a restart in
+        # save-followed.ini, counts every backup of the game, so the saves in
+        # that one still follow onto the console.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        os.makedirs(os.path.join(xbox, "Hdd1", "Content", self.OLA))
+        ola = os.path.join(xbox, "Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        followed = os.path.join(os.path.dirname(self.config), "save-followed.ini")
+        ftp, options = self.save_ftp(xbox)
+        options = ("--ping", "1") + options
+        self.start(*options)
+        self.assertTrue(self.wait(lambda: len(read_backups(saves)) == 1, 30))
+        self.assertTrue(self.wait(lambda: os.path.exists(followed) and "127.0.0.2|4D5307E6|" in open(followed).read(), 15))
+        self.assertFalse(os.path.exists(ola))
+        self.restart(*options, between=lambda: save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.OLA + "/Slot": b"ola's, from the laptop"}))
+        self.assertTrue(self.wait(lambda: os.path.exists(ola), 30))
+        with open(ola, "rb") as f:
+            self.assertEqual(f.read(), b"ola's, from the laptop")
+
+    def test_saves_put_on_a_console_aren_t_taken_for_saves_played_in_aurora_after_a_restart(self):
+        # The console's own backup is the game's newest; a profile put on it
+        # since gets its newest saves from an older backup, with nothing to
+        # back up. After a restart those saves aren't taken for saves played
+        # in Aurora: neither backed up again nor downloaded to compare.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.OLA + "/Slot": b"ola's"})
+        ola = os.path.join(xbox, "Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        ftp, options = self.save_ftp(xbox)
+        options = ("--ping", "1") + options
+        self.start(*options)
+
+        def mine():
+            return [name for name, ini, _ in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+        self.assertTrue(self.wait(mine, 30))
+        time.sleep(3)  # The follow is done with it.
+        os.makedirs(os.path.join(xbox, "Hdd1", "Content", self.OLA))
+        self.json("POST", "/api/settings", {"saveFollow": False})
+        self.json("POST", "/api/settings", {"saveFollow": True})
+        self.assertTrue(self.wait(lambda: os.path.exists(ola), 30))
+        time.sleep(3)
+        made = mine()
+        looked = len(ftp.log)
+        self.restart(*options)
+        self.assertTrue(self.wait(lambda: "CWD /Hdd1/Content/E0000123456789AB/4D5307E6/00000001" in ftp.log[looked:], 30))
+        time.sleep(3)
+        self.assertEqual(mine(), made)
+        self.assertNotIn("changed since their last backup", json.dumps(self.json("GET", "/api/log?after=0")))
+        self.assertEqual([line for line in ftp.log[looked:] if line.startswith("RETR")], [])
+
+    def test_a_copy_waits_only_for_saves_being_written_not_for_ones_waiting_their_turn(self):
+        # A restore that waits for the console's FTP server (another one
+        # being written there) doesn't make a copy asked for meanwhile wait
+        # too: after two minutes that would fail the copy. The copy goes
+        # once the first restore is done, and the one that waited is turned
+        # down while it writes.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.xbox_game()
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_follow=0\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        self.addCleanup(ftp.gate.set)
+        self.start("--ping", "1", *options)
+
+        def mine():
+            return [name for name, ini, _ in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+        self.assertTrue(self.wait(mine, 30))
+        name = mine()[0]
+        time.sleep(2)  # The follow is done with it.
+        ftp.gate.clear()  # The first restore's upload is held at the console.
+        first = self.restore_in_background(name, "127.0.0.2")
+        self.assertTrue(self.wait(lambda: "STOR Campaign" in ftp.log, 15))
+        looked = len(ftp.log)
+        second = []
+
+        def restore():
+            try:
+                second.append(self.call("POST", "/api/saves/restore", {"name": name, "address": "127.0.0.2"}))
+            except OSError:
+                second.append(None)
+        threading.Thread(target=restore, daemon=True).start()
+        time.sleep(1)  # It waits for the console's FTP server.
+        self.json("POST", "/api/copy", {"game": "Halo - Combat Evolved", "address": "127.0.0.2"})
+        self.state_when(lambda s: s["installs"] and s["installs"][-1]["state"] == "copying")
+        ftp.gate.set()
+        self.assertTrue(self.wait(lambda: first and second, 15))
+        self.assertEqual(first, [200])
+        status, _, data = second[0]
+        self.assertEqual(status, 400)
+        self.assertIn(b"Something is being copied to it. Try once that's done.", data)
+        job = self.state_when(lambda s: s["installs"][-1]["state"] not in ("queued", "copying"), 30)["installs"][-1]
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertNotIn("STOR Campaign", ftp.log[looked:])
+
+    def test_backups_waiting_for_their_consoles_hold_up_no_saves_following(self):
+        # Backups after a game wait while their console shows the party
+        # wheel (or is in a game, or off). However many wait, the newest
+        # saves still follow onto another console meanwhile.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_delay=1\nsave_follow=0\n")
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        save_backup(saves, "4D5307E6_2026-11-01_10-00-00.zip", {self.OLA + "/Slot": b"ola's"})
+        hosts = ["127.0.0.%d" % n for n in range(2, 9)]  # This console, and six that play.
+        port = free_port()
+        web = AuroraWeb(host=hosts[0])
+        self.addCleanup(web.close)
+        options = ["--ping", "1", "--ftp-port", str(port), "--aurora-web-port", str(web.port)]
+        for host in hosts:
+            root = os.path.join(self.tmp.name, "xbox-" + host)
+            os.makedirs(os.path.join(root, "Hdd1", "Content", self.OLA if host == hosts[0] else self.MARCUS))
+            ftp = aurora_ftp.Server(root, port, host=host)
+            threading.Thread(target=ftp.serve_forever, daemon=True).start()
+            self.addCleanup(ftp.server_close)
+            self.addCleanup(ftp.shutdown)
+            if host != hosts[0]:
+                self.addCleanup(AuroraWeb(host=host, port=web.port).close)
+            options += ["--xbox", host]
+        self.start(*options)
+        players = hosts[1:]
+        console = lambda s, host: next((x for x in s["consoles"] if x["address"] == host), {})  # noqa: E731
+        slot = os.path.join(self.tmp.name, "xbox-" + hosts[0], "Hdd1", "Content", self.OLA, "4D5307E6", "00000001", "Slot")
+        with contextlib.ExitStack() as stack:
+            for host in players:
+                plugin = Client.__new__(Client)
+                plugin.conn = stack.enter_context(connect_from(host, self.port))
+                self.assertEqual(plugin.mount("Halo 3.iso"), 1)
+                self.party_text(host)  # Its wheel shows as its game ends.
+            self.state_when(lambda s: all(console(s, host).get("inAurora") for host in players), 30)
+            time.sleep(3)  # Each one's backup waits for its wheel to go.
+            for host in players:
+                self.party_text(host)
+            self.json("POST", "/api/settings", {"saveFollow": True})
+            self.assertTrue(self.wait(lambda: os.path.exists(slot), 15))
+        with open(slot, "rb") as f:
+            self.assertEqual(f.read(), b"ola's")
+
+    def test_a_game_s_saves_are_backed_up_while_a_game_is_copied_to_the_console(self):
+        # A backup only downloads, so the one after a game isn't held up by a
+        # copy to the console (Aurora's FTP server takes one upload at a
+        # time: saves are put there only once the copy is done).
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.xbox_game()
+        with open(self.config, "w") as f:
+            f.write("[Server]\nsave_delay=1\n")
+        xbox = os.path.join(self.tmp.name, "xbox")
+        save = self.save_console(xbox)
+        saves = os.path.join(os.path.dirname(self.config), "Saves")
+        ftp, options = self.save_ftp(xbox)
+        self.addCleanup(ftp.gate.set)
+        self.start("--ping", "1", *options)
+
+        def mine():
+            return [files for _, ini, files in read_backups(saves) if "console=127.0.0.2\r\n" in ini]
+
+        def stores():
+            return [line for line in ftp.log if line.startswith("STOR")]
+        self.assertTrue(self.wait(mine, 30))
+        time.sleep(2)  # The follow is done with it.
+        ftp.gate.clear()  # The copy's first upload is held at the console.
+        self.json("POST", "/api/copy", {"game": "Halo - Combat Evolved", "address": "127.0.0.2"})
+        self.assertTrue(self.wait(stores, 15))
+        held = stores()
+        with connect_from("127.0.0.2", self.port) as conn:
+            plugin = Client.__new__(Client)
+            plugin.conn = conn
+            self.assertEqual(plugin.mount("Halo 3.iso"), 1)
+            with open(save, "wb") as f:
+                f.write(b"halo save 2, played on")
+            self.assertTrue(self.wait(lambda: len(mine()) == 2, 30))
+        self.assertEqual(mine()[-1][self.MARCUS + "/Campaign"], b"halo save 2, played on")
+        self.assertEqual(stores(), held)  # The copy still waits at the console.
+        self.assertEqual(self.json("GET", "/api/state")["installs"][-1]["state"], "copying")
+        ftp.gate.set()
+        job = self.state_when(lambda s: s["installs"][-1]["state"] not in ("queued", "copying"), 30)["installs"][-1]
+        self.assertEqual(job["state"], "done", job.get("error"))
 
     def test_pings_each_console(self):
         # A ping now and then (a connect to its FTP port, refused here) shows
@@ -4602,8 +6380,12 @@ class Dashboard(DashboardTest):
         ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")  # A port free on 127.0.0.2 itself.
         ftp_port = ftp.server_address[1]
         threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        # The NetDisc360.xex this server carries: the same file as the console's.
+        plugin = os.path.join(self.tmp.name, "NetDisc360.xex")
+        with open(plugin, "wb") as f:
+            f.write(b"DRIVE")
         try:
-            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port))
+            self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp_port), "--plugin", plugin)
             found = self.json("POST", "/api/consoles/find", {"around": "127.0.0.2"})
             self.assertEqual(found["networks"], ["127.0.0.0/24"])
             self.assertEqual([(c["address"], c["aurora"]) for c in found["found"]], [("127.0.0.2", True)])
@@ -4622,6 +6404,8 @@ class Dashboard(DashboardTest):
             self.assertEqual([gone["kind"], gone["found"]], ["other", False])
             # The plugin's name since it has its own disc drive, from the hard drive as on an RGH console.
             self.assertEqual([drive["slot"], drive["kind"], drive["found"], drive["sha256"]], [4, "tiles", True, hashlib.sha256(b"DRIVE").hexdigest()])
+            # Whether it is the version this server comes with (releases have it only in the 7z).
+            self.assertEqual([drive["sameAsServer"], tiles["sameAsServer"]], [True, False])
             # server= in the NetDisc360.ini next to it, the port left off.
             self.assertEqual([drive[k] for k in ("txt", "server", "serverFrom")], [True, "10.0.0.7", "/Hdd1/Plugins/NetDisc360.ini"])
             # A login typed in the wizard is tried before it's saved.
@@ -4702,8 +6486,36 @@ class Dashboard(DashboardTest):
             r, checks = check()
             self.assertEqual(checks["plugin-base"], ("good", ""))
             self.assertEqual(checks["server"], ("good", ""))
+            self.assertTrue(r["drive"]["sameAsServer"])
+            self.assertNotIn("plugin-different", checks)
             self.assertNotIn("netiso-first", checks)
             self.assertEqual(self.call("POST", "/api/health/fix", {"address": "127.0.0.2", "fix": "netiso-off"})[0], 400)
+
+            # A valid XEX at the right base can still be an older dev build.
+            current = os.path.join(xbox, "Usb0", "NetDisc360.xex")
+            previous = plugin_xex(0x91C00000) + b"other build"
+            with open(current, "wb") as f:
+                f.write(previous)
+            r, checks = check()
+            self.assertEqual(checks["plugin-different"], ("warn", "plugin-update"))
+            self.assertFalse(r["drive"]["sameAsServer"])
+            update = {"address": "127.0.0.2", "fix": "plugin-update",
+                      "sha256": r["drive"]["sha256"], "serverSha256": r["drive"]["serverSha256"]}
+            for key in ("sha256", "serverSha256"):
+                self.assertEqual(self.call("POST", "/api/health/fix", dict(update, **{key: "0" * 64}))[0], 400)
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), previous)
+            self.assertIn("NetDisc360.xex", self.json("POST", "/api/health/fix", update)["note"])
+            with open(current, "rb") as f:
+                self.assertEqual(f.read(), plugin_xex(0x91C00000))
+            copies = []
+            for filename in os.listdir(kept):
+                if filename.startswith("NetDisc360.xex-"):
+                    with open(os.path.join(kept, filename), "rb") as f:
+                        copies.append(f.read())
+            self.assertIn(previous, copies)
+            self.assertNotIn("plugin-different", check()[1])
+            self.assertEqual(self.call("POST", "/api/health/fix", update)[0], 400)
 
             # LiNK: a script turns it off once as Aurora starts (no Aurora web server here to restart it).
             self.assertIn("the next time it starts", fix("link-off"))
@@ -5871,6 +7683,19 @@ class Dashboard(DashboardTest):
                 self.json("POST", "/api/titleupdates/use", {"game": "Halo 3", "address": "127.0.0.2", "path": path})
                 self.assertEqual(wait_queue()[-1]["state"], "done")
                 self.assertEqual([a[0] for a in aurora_starts()], [content_id(newest).upper()])
+                # Aurora also lists the same update in the Cache, with no copy in
+                # its store: as Aurora starts the game it would delete that file
+                # and put nothing back, so the one with the copy is put on.
+                with contextlib.closing(sqlite3.connect(content)) as db, db:
+                    db.execute("INSERT INTO TitleUpdates (Id, FileName, LiveDeviceId, LivePath, TitleId, MediaId, Hash) VALUES (5, 'TU_HALO3', ?, '\\Cache\\', ?, ?, ?)",
+                               (device, 0x4D5307E6, 0x1A2B3C4D, content_id(newest).upper()))
+                self.json("POST", "/api/titleupdates/off", {"game": "Halo 3", "address": "127.0.0.2"})
+                self.assertEqual(wait_queue()[-1]["state"], "done")
+                aurora_starts()
+                path = next(f["path"] for f in switched()[0]["files"] if f["where"] == "aside" and f["offer"] == "111")
+                self.json("POST", "/api/titleupdates/use", {"game": "Halo 3", "address": "127.0.0.2", "path": path})
+                self.assertEqual(wait_queue()[-1]["state"], "done")
+                self.assertEqual([(a[0], a[2]) for a in aurora_starts()], [(content_id(newest).upper(), backup)])
             else:
                 print("Skipped running the Aurora script: no lupa (pip install lupa).", file=sys.stderr)
             with open(script, encoding="utf-8") as f:
@@ -6095,6 +7920,320 @@ class Dashboard(DashboardTest):
         self.assertFalse(found["Halo 3"]["consoles"][0]["checked"])  # Off: not checked by itself.
         self.assertEqual(len(unity.asked), asked)
         self.assertFalse(self.json("GET", "/api/titleupdates/all")["auto"])
+
+    def test_installs_title_updates_from_the_saved_list_while_xboxunity_is_down(self):
+        # XboxUnity has its outages: meanwhile its list got before (kept on
+        # this PC, however old) is used, and an update downloaded before goes
+        # on the console without XboxUnity. A list is good for a week: until
+        # then XboxUnity isn't asked again.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Forza 4.iso", 0x11112222, 0x4D530910)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        newest = tu_package(0x4D5307E6, 0x1A2B3C4D, "Title Update 2")
+        fable = tu_package(0x4D5307F1, 0x22223333, "Title Update 1")
+        unity = fake_unity(self, titles={"4D5307E6": {"Type": 1, "MediaIDS": [{"MediaID": "1A2B3C4D", "Updates": [
+            {"TitleUpdateID": "111", "Version": "2", "Name": "Title Update 2", "Size": str((len(newest) + 1023) // 1024), "hash": content_id(newest)}]}]},
+                                         "4D5307F1": {"Type": 1, "MediaIDS": [{"MediaID": "22223333", "Updates": [
+            {"TitleUpdateID": "222", "Version": "1", "Name": "Title Update 1", "Size": str((len(fable) + 1023) // 1024), "hash": content_id(fable)}]}]}},
+            files={"111": ("tu00000002_00000000", newest), "222": ("tu00000001_00000000", fable)})
+        xbox = os.path.join(self.tmp.name, "xbox")
+        updates = os.path.join(xbox, "Hdd1", "Content", "0000000000000000", "4D5307E6", "000B0000")
+        os.makedirs(updates)
+        ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")
+        threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        self.addCleanup(ftp.server_close)
+        self.addCleanup(ftp.shutdown)
+        args = ("--xbox", "127.0.0.2", "--ftp-port", str(ftp.server_address[1]), "--xboxunity", unity.base + "/Resources/Lib")
+        self.start(*args)
+        self.state_when(lambda s: s["library"]["games"] == 3 and s["consoles"])
+
+        def install(game):
+            status, _, data = self.call("POST", "/api/titleupdates/install", {"game": game, "address": "127.0.0.2"})
+            if status != 200:
+                return json.loads(data)["error"]
+            return self.state_when(lambda s: s["installs"] and all(j["state"] not in ("queued", "copying") for j in s["installs"]), 60)["installs"][-1]
+        job = install("Halo 3")
+        self.assertEqual(job["state"], "done", job["error"])
+        os.remove(os.path.join(updates, "tu00000002_00000000"))
+        self.assertEqual([o["id"] for o in self.json("GET", "/api/titleupdates?game=Fable%20II")["offers"]], ["222"])  # Its list, not its file.
+        saved = os.path.join(os.path.dirname(self.config), "TitleUpdates", "4D5307E6", "xboxunity.json")
+        with open(saved, encoding="utf-8", newline="") as f:
+            when, rest = f.read().split("\n", 1)
+
+        def days_on(days):
+            """Halo 3's list as got days ago, and the server restarted."""
+            with open(saved, "w", encoding="utf-8", newline="") as f:
+                f.write("%d\n%s" % (int(when) - days * 86400, rest))
+            self.restart(*args)
+            self.state_when(lambda s: s["library"]["games"] == 3 and s["consoles"])
+        # Three days on: the list is used as it is, for the page and to install.
+        days_on(3)
+        asked = len(unity.asked)
+        found = self.json("GET", "/api/titleupdates?game=Halo%203")
+        self.assertEqual(([o["id"] for o in found["offers"]], found["listError"]), (["111"], ""))
+        self.assertAlmostEqual(time.time() - found["listChecked"], 3 * 86400, delta=600)
+        job = install("Halo 3")
+        self.assertEqual(job["state"], "done", job["error"])
+        self.assertEqual(unity.asked[asked:], [])  # Not even for the file: the copy on this PC.
+        os.remove(os.path.join(updates, "tu00000002_00000000"))
+        # Eight days on, XboxUnity answers with errors, and the server was restarted.
+        unity.down = 500
+        days_on(8)
+        asked = len(unity.asked)
+        job = install("Halo 3")
+        self.assertEqual((job["state"], job["label"]), ("done", "Title update 2"), job["error"])
+        with open(os.path.join(updates, "tu00000002_00000000"), "rb") as f:
+            self.assertEqual(f.read(), newest)
+        self.assertTrue([a for a in unity.asked[asked:] if "TitleUpdateInfo.php" in a])  # Asked for the list: it's over a week old.
+        self.assertEqual([a for a in unity.asked[asked:] if "TitleUpdate.php" in a], [])  # The copy on this PC.
+        # The page says it's going by the list from eight days ago, and why.
+        found = self.json("GET", "/api/titleupdates?game=Halo%203")
+        self.assertEqual(([o["id"] for o in found["offers"]], found["error"]), (["111"], ""))
+        self.assertEqual(found["listError"], "XboxUnity isn't working right now (it answered with error 500). Updates already on this PC still install; try again later.")
+        self.assertAlmostEqual(time.time() - found["listChecked"], 8 * 86400, delta=600)
+        # A game with no list yet says why, and what still works.
+        self.assertEqual(install("Forza 4"), "XboxUnity isn't working right now (it answered with error 500). Updates already on this PC still install; try again later.")
+        # An update in the list but not on this PC can't be downloaded meanwhile: try again later.
+        job = install("Fable II")
+        self.assertEqual((job["state"], job["error"]), ("failed", "Couldn't download Title Update 1: XboxUnity isn't working right now (it answered with error 500). Try again later."))
+
+    def test_shows_how_far_a_title_update_is_and_downloads_it_once_for_all_consoles(self):
+        # The title update box follows each console's job: how much of the
+        # download from XboxUnity is in, then the copy to the console. Two
+        # consoles that want the same update at once share one download.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        newest = tu_package(0x4D5307E6, 0x1A2B3C4D, "Title Update 2", size=0x100000)
+        unity = fake_unity(self, titles={"4D5307E6": {"Type": 1, "MediaIDS": [{"MediaID": "1A2B3C4D", "Updates": [
+            {"TitleUpdateID": "111", "Version": "2", "Name": "Title Update 2", "Size": str((len(newest) + 1023) // 1024), "hash": content_id(newest)}]}]}},
+            files={"111": ("tu00000002_00000000", newest)}, trickle=0.1)
+        consoles = {}
+        for host in ("127.0.0.2", "127.0.0.3"):
+            xbox = os.path.join(self.tmp.name, "xbox-" + host)
+            os.makedirs(os.path.join(xbox, "Hdd1"))
+            ftp = aurora_ftp.Server(xbox, consoles["127.0.0.2"][1].server_address[1] if consoles else 0, host=host)
+            threading.Thread(target=ftp.serve_forever, daemon=True).start()
+            self.addCleanup(ftp.server_close)
+            self.addCleanup(ftp.shutdown)
+            consoles[host] = (xbox, ftp)
+        port = consoles["127.0.0.2"][1].server_address[1]
+        self.start("--xbox", "127.0.0.2", "--xbox", "127.0.0.3", "--ftp-port", str(port), "--xboxunity", unity.base + "/Resources/Lib")
+        self.state_when(lambda s: s["library"]["games"] == 1 and len(s["consoles"]) == 2)
+        for host in consoles:
+            self.json("POST", "/api/titleupdates/install", {"game": "Halo 3", "address": host})
+
+        def updates(s):
+            return [j for j in s["installs"] if j["kind"] == "update"]
+        # Part way: the bytes in so far of XboxUnity's whole file, for the page's "N% (x of y MB)".
+        part = self.state_when(lambda s: any(j["state"] == "copying" and j["phase"] == "download" and 0 < j["done"] < j["total"] for j in updates(s)), 30)
+        job = next(j for j in updates(part) if j["state"] == "copying" and j["phase"] == "download" and 0 < j["done"] < j["total"])
+        self.assertEqual((job["total"], job["label"], job["game"]), (len(newest), "Title update 2", "Halo 3"))
+        done = self.state_when(lambda s: len(updates(s)) == 2 and all(j["state"] not in ("queued", "copying") for j in updates(s)), 60)
+        self.assertEqual(sorted((j["address"], j["state"], j["error"]) for j in updates(done)), [("127.0.0.2", "done", ""), ("127.0.0.3", "done", "")])
+        for host, (xbox, _) in consoles.items():
+            with open(os.path.join(xbox, "Hdd1", "Content", "0000000000000000", "4D5307E6", "000B0000", "tu00000002_00000000"), "rb") as f:
+                self.assertEqual(f.read(), newest, host)
+        self.assertEqual(len([a for a in unity.asked if "TitleUpdate.php" in a]), 1)  # Downloaded once.
+
+    def test_says_why_xboxunity_couldn_t_be_asked(self):
+        # Only a computer that reaches nothing is asked whether it's online: a
+        # site that answers with errors, or not in time, is down.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        unity = fake_unity(self, down=500, hang=5)
+        self.start("--xboxunity", unity.base + "/Resources/Lib", "--lookup-seconds", "2")
+        self.state_when(lambda s: s["library"]["games"] == 1)
+
+        def asked():
+            return self.json("GET", "/api/titleupdates?game=Halo%203&refresh=1")["error"]
+        self.assertEqual(asked(), "XboxUnity isn't working right now (it answered with error 500). Updates already on this PC still install; try again later.")
+        unity.down = 503
+        self.assertIn("(it answered with error 503)", asked())
+        unity.down = "hang"
+        started = time.time()
+        self.assertEqual(asked(), "XboxUnity didn't answer in time; it may be down. Updates already on this PC still install; try again later.")
+        self.assertLess(time.time() - started, 5)
+        # Without a refresh, a failure isn't asked again at once (XboxUnity is down).
+        asked_before = len(unity.asked)
+        self.assertIn("didn't answer in time", self.json("GET", "/api/titleupdates?game=Halo%203")["error"])
+        self.assertEqual(len(unity.asked), asked_before)
+        # Nothing at all there: this computer may be offline.
+        closed = free_port()
+        self.restart("--xboxunity", "http://127.0.0.1:%d/Resources/Lib" % closed)
+        self.state_when(lambda s: s["library"]["games"] == 1)
+        self.assertEqual(asked(), "Can't reach 127.0.0.1. Is this computer online?")
+
+    def test_copy_to_xbox_puts_the_icon_in_a_copy_that_had_none(self):
+        # A game copied while no icon could be found gets it when it's copied
+        # again: it's there already, so only its header is written.
+        self.add_iso("Halo 3 (USA).iso", 0x1A2B3C4D, 0x4D5307E6)
+        images = fake_unity(self, down=500)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        os.makedirs(os.path.join(xbox, "Hdd1"))
+        ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")
+        threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        self.addCleanup(ftp.server_close)
+        self.addCleanup(ftp.shutdown)
+        args = ("--xbox", "127.0.0.2", "--ftp-port", str(ftp.server_address[1]), "--xbox-images", images.base)
+        self.start(*args)
+        self.state_when(lambda s: s["library"]["games"] == 1)
+
+        def copy():
+            self.json("POST", "/api/copy", {"game": "Halo 3 (USA)", "address": "127.0.0.2"})
+            return self.state_when(lambda s: s["installs"] and s["installs"][-1]["state"] not in ("queued", "copying"), 60)["installs"][-1]
+        self.assertEqual(copy()["state"], "done")
+        header = os.path.join(xbox, "Hdd1", "Content", "0000000000000000", "4D5307E6", "00007000", "1A2B3C4D")
+        with open(header, "rb") as f:
+            before = f.read()
+        self.assertEqual(before[0x171A:0x971A], bytes(0x8000))
+        # Microsoft's server is back (asked again after a restart: it was down).
+        icon = png()
+        images.down, images.tiles = None, {"4D5307E6": icon}
+        self.restart(*args)
+        self.state_when(lambda s: s["library"]["games"] == 1)
+        # Its header cut short on the way would take the game off the Xbox
+        # home: it's put back as it was (the game is there, so the copy is done).
+        ftp.cut["1A2B3C4D"] = 1
+        self.assertEqual(copy()["state"], "done")
+        with open(header, "rb") as f:
+            self.assertEqual(f.read(), before)
+        ftp.stored.clear()
+        job = copy()
+        self.assertEqual((job["state"], job["skipped"]), ("done", job["files"]), job.get("error"))
+        self.assertEqual(ftp.stored, ["1A2B3C4D"])  # The header alone (the FTP server hears names only).
+        with open(header, "rb") as f:
+            after = f.read()
+        self.assertEqual((struct.unpack_from(">II", after, 0x1712), after[0x171A:0x171A + len(icon)], after[0x571A:0x571A + len(icon)]),
+                         ((len(icon), len(icon)), icon, icon))
+        self.assertEqual(after[0x32C:0x340], hashlib.sha1(after[0x344:0x344 + 0xACBC]).digest())
+        self.assertEqual(after[0x340:0x1712], before[0x340:0x1712])  # The rest as it was, the Data files' hashes too.
+        self.assertIn("Halo 3 (USA)'s icon is back on the Xbox home", json.dumps(self.json("GET", "/api/state")["events"]))
+        # Cut short and not put back either: the copy says how to get the
+        # game back, and copying it again does (sending only its header).
+        with open(header, "wb") as f:
+            f.write(before)
+        ftp.cut["1A2B3C4D"] = 2
+        job = copy()
+        self.assertEqual(job["state"], "failed")
+        kept = os.path.join(os.path.dirname(self.config), "Art", "4D5307E6", "127.0.0.2-1A2B3C4D.orig")  # The header as it was, kept on this PC.
+        self.assertTrue(job["error"].startswith("Copy Halo 3 (USA) to Xbox again if it's gone from the Xbox home: only what's missing is sent "
+                                                "(its old header is kept in %s)" % kept), job["error"])
+        with open(kept, "rb") as f:
+            self.assertEqual(f.read(), before)
+        ftp.stored.clear()
+        job = copy()
+        self.assertEqual((job["state"], job["skipped"]), ("done", job["files"] - 1), job.get("error"))
+        self.assertEqual(ftp.stored, ["1A2B3C4D"])
+        with open(header, "rb") as f:
+            self.assertEqual(f.read(), after)
+
+    def test_copy_to_xbox_sends_again_the_data_of_another_package_of_the_game(self):
+        # Another tool's package of the same disc (iso2god's) has the same
+        # name, and Data files of the same sizes but not the same bytes: with
+        # its header gone, Copy to Xbox sends them again, never mixing them
+        # with a header of its own. Its own are still left out.
+        self.add_iso("Halo 3 (USA).iso", 0x1A2B3C4D, 0x4D5307E6)
+        xbox = os.path.join(self.tmp.name, "xbox")
+        os.makedirs(os.path.join(xbox, "Hdd1"))
+        ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")
+        threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        self.addCleanup(ftp.server_close)
+        self.addCleanup(ftp.shutdown)
+        self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp.server_address[1]))
+        self.state_when(lambda s: s["library"]["games"] == 1)
+
+        def copy():
+            self.json("POST", "/api/copy", {"game": "Halo 3 (USA)", "address": "127.0.0.2"})
+            return self.state_when(lambda s: s["installs"] and s["installs"][-1]["state"] not in ("queued", "copying"), 60)["installs"][-1]
+        self.assertEqual(copy()["state"], "done")
+        header = os.path.join(xbox, "Hdd1", "Content", "0000000000000000", "4D5307E6", "00007000", "1A2B3C4D")
+        data = os.path.join(header + ".data", "Data0000")
+        made = {}
+        for path in (header, data):
+            with open(path, "rb") as f:
+                made[path] = f.read()
+        with open(data, "wb") as f:
+            f.write(os.urandom(len(made[data])))
+        with open(header, "wb") as f:
+            f.write(god_package_header(0x4D5307E6, 0x1A2B3C4D, "Halo 3")[:0x5800])  # Cut short.
+        ftp.stored.clear()
+        job = copy()
+        self.assertEqual((job["state"], job["skipped"]), ("done", 0), job.get("error"))
+        self.assertEqual(ftp.stored, ["Data0000", "1A2B3C4D"])  # The FTP server hears names only.
+        for path, expected in made.items():
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), expected, path)
+        with open(header, "r+b") as f:
+            f.truncate(0x5800)
+        ftp.stored.clear()
+        job = copy()
+        self.assertEqual((job["state"], job["skipped"]), ("done", job["files"] - 1), job.get("error"))
+        self.assertEqual(ftp.stored, ["1A2B3C4D"])
+
+    def test_leaves_an_icon_site_that_answers_with_a_page_alone_for_icons(self):
+        # A site that answers with a page in place of an icon (an error page,
+        # a captive portal's) isn't asked for icons again for a while; still
+        # for names (XboxUnity's).
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        page = b"<html><body>Sign in to use this network</body></html>"
+        sites = fake_unity(self, tiles={"4D5307E6": page, "4D5307F1": page}, icons={"4D5307E6": page, "4D5307F1": page},
+                           names={"4D5307E6": "Halo 3", "4D5307F1": "Fable II"})
+        xbox = os.path.join(self.tmp.name, "xbox")
+        os.makedirs(os.path.join(xbox, "Hdd1"))
+        ftp = aurora_ftp.Server(xbox, 0, host="127.0.0.2")
+        threading.Thread(target=ftp.serve_forever, daemon=True).start()
+        self.addCleanup(ftp.server_close)
+        self.addCleanup(ftp.shutdown)
+        self.start("--xbox", "127.0.0.2", "--ftp-port", str(ftp.server_address[1]), "--xbox-images", sites.base, "--xboxunity", sites.base + "/Resources/Lib")
+        self.state_when(lambda s: s["library"]["games"] == 2)
+
+        def copy(game):
+            self.json("POST", "/api/copy", {"game": game, "address": "127.0.0.2"})
+            return self.state_when(lambda s: s["installs"] and s["installs"][-1]["state"] not in ("queued", "copying"), 60)["installs"][-1]
+        self.assertEqual(copy("Halo 3")["state"], "done")
+        self.assertIn("/content/images/66acd000-77fe-1000-9115-d8024d5307e6/1033/tile.png", sites.asked)
+        self.assertIn("/Resources/Lib/Icon.php?tid=4D5307E6", sites.asked)
+        asked = len(sites.asked)
+        self.assertEqual(copy("Fable II")["state"], "done")
+        self.assertEqual([a for a in sites.asked[asked:] if "tile.png" in a or "Icon.php" in a], [])
+        self.assertTrue([a for a in sites.asked[asked:] if a.startswith("/Resources/Lib/TitleList.php") and "search=4D5307F1" in a], sites.asked[asked:])
+
+    def test_looks_up_title_updates_once_an_hour_while_xboxunity_is_down(self):
+        # XboxUnity down (it answers with errors, or not in time): the daily
+        # look-up stops at the first game, and the rest wait for its next try
+        # an hour later. Not a wait and a line in the log for each game.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Forza 4.iso", 0x11112222, 0x4D530910)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        unity = fake_unity(self, down=500)
+        with open(self.config, "w") as f:
+            f.write("[Server]\ntu_auto_delay=0\n")
+        self.start("--xboxunity", unity.base + "/Resources/Lib")
+        self.state_when(lambda s: s["library"]["games"] == 3)
+        lists = lambda: [a for a in unity.asked if "TitleUpdateInfo.php" in a]
+        deadline = time.time() + 15
+        while not lists() and time.time() < deadline:
+            time.sleep(0.2)
+        time.sleep(5)
+        self.assertEqual(len(lists()), 1, lists())
+        self.assertEqual(json.dumps(self.json("GET", "/api/log?after=0")).count("title updates on XboxUnity"), 1)
+
+    def test_looks_up_the_other_games_title_updates_while_xboxunity_fails_for_one(self):
+        # XboxUnity answers with an error for one game alone: the look-up
+        # stops there, but its next try starts after that game, so the
+        # others still get theirs.
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.add_iso("Forza 4.iso", 0x11112222, 0x4D530910)
+        self.add_iso("Fable II.iso", 0x22223333, 0x4D5307F1)
+        unity = fake_unity(self, down={"/Resources/Lib/TitleUpdateInfo.php?titleid=4D5307E6": 500})  # The first game.
+        with open(self.config, "w") as f:
+            f.write("[Server]\ntu_auto_delay=0\ntu_auto_retry=2\n")  # Its next try 2 s later, not an hour.
+        self.start("--xboxunity", unity.base + "/Resources/Lib")
+        self.state_when(lambda s: s["library"]["games"] == 3)
+        asked = lambda: {a.split("titleid=")[1] for a in unity.asked if "TitleUpdateInfo.php" in a}
+        deadline = time.time() + 20
+        while len(asked()) < 3 and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(asked(), {"4D5307E6", "4D5307F1", "4D530910"})
 
     def check_god(self, header_path, image, start, title_id, media_id, title):
         """Reads a GOD package back as the console does, checking each hash
@@ -6453,6 +8592,204 @@ NODE = shutil.which("node")
 SYNC_OWNER = "owner-key-for-the-sync-tests-0123"
 
 
+@unittest.skipUnless(NODE, "needs node, for the statistics Worker")
+class Statistics(DashboardTest):
+    """Anonymous usage statistics, against the statistics Worker (stats/)
+    run by tests/stats_worker.mjs with its storage in memory."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = subprocess.Popen([NODE, os.path.join(HERE, "stats_worker.mjs")],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        line = self.worker.stdout.readline()
+        self.assertTrue(line.startswith("listening "), line)
+        self.url = "http://127.0.0.1:%d" % int(line.split()[1])
+        self.seen = []
+        self.reader = threading.Thread(target=lambda: [self.seen.append(l.strip()) for l in self.worker.stdout], daemon=True)
+        self.reader.start()
+
+    def tearDown(self):
+        self.worker.kill()
+        self.worker.wait()
+        self.reader.join(5)
+        self.worker.stdout.close()
+        super().tearDown()
+
+    def start(self, *extra):
+        super().start("--stats-url", self.url, "--stats-delay", "1", *extra)
+
+    @staticmethod
+    def wait_for(condition, seconds):
+        deadline = time.time() + seconds
+        while not condition() and time.time() < deadline:
+            time.sleep(0.2)
+        return condition()
+
+    def reports(self):
+        return [json.loads(l[7:]) for l in list(self.seen) if l.startswith("report ")]
+
+    def console_count(self):
+        return self.json("GET", "/api/stats")["report"]["consoles"]
+
+    def plugin(self, address, token):
+        with contextlib.closing(Client(self.port, address)) as c:
+            c.request(0, index=0x4e44, offset=1)
+            self.assertEqual(exact(c.conn, 8), b"ISVRid01")
+            c.request(0, index=0x4e49, offset=token)
+            self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+            self.assertEqual(c.ping(), b"ISVRokOK")
+
+    def saved_settings(self):
+        if not os.path.exists(self.config):
+            return ""
+        with open(self.config) as f:
+            return f.read()
+
+    def test_plugin_follows_an_ip_change_without_media_sharing(self):
+        one, two = "127.0.0.1", "127.0.0.2"
+        token = 0x81ab23456789cdef
+        self.start("--xbox", one, "--xbox", two)
+        self.plugin(one, token)
+        with contextlib.closing(Client(self.port, two)) as c:
+            self.assertEqual(c.ping(), b"ISVRokOK")
+            # An unnegotiated token, unknown version or empty token is ignored.
+            for index, offset in [(0x4e49, token), (0x4e44, 2), (0x4e49, token)]:
+                c.request(0, index=index, offset=offset)
+                self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+        self.plugin(two, 0)
+        self.assertEqual(self.console_count(), 2)
+        self.plugin(two, token)
+        self.assertEqual(self.console_count(), 1)
+        # The controls still have two distinct network destinations.
+        self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), 2)
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count("%016x" % token) == 2, 20))
+        self.restart("--xbox", two)
+        self.assertEqual(self.console_count(), 1)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 1)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("%016x" % token, json.dumps(self.reports()))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()))
+        self.plugin(two, token + 1)  # A different console took this address.
+        self.assertEqual(self.console_count(), 2)
+        self.json("POST", "/api/forget", {"address": one})
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(one + "|", self.saved_settings())
+
+    def test_old_media_id_matches_new_plugin(self):
+        udn = "46687478-4105-2000-0000-0022484be1c5"
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000|%s|FABLE\nconsole2=127.0.0.3|1700000000|%s|RENAMED\n" % (udn, udn))
+        self.start("--xbox", "127.0.0.2")
+        self.assertEqual(self.console_count(), 2)
+        token = hashlib.sha1(b"NetDisc360/adapter/v1" + bytes.fromhex(udn[-12:])).digest()[:8]
+        self.plugin("127.0.0.2", int.from_bytes(token, "big"))
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(udn, json.dumps(self.json("GET", "/api/stats")["report"]))
+
+    def test_serial_across_adapters_and_conflicting_ids(self):
+        # Identical names, two adapters on one Xbox, and a second Xbox
+        # reporting the first one's UDN. A blank serial never identifies a box.
+        first = MediaSharing()
+        self.addCleanup(first.close)
+        addresses = ["127.0.0.%d" % i for i in range(1, 6)]
+        for address, serial, udn in zip(addresses[1:],
+                                       [first.serial, "123456789012", "000000000000", ""],
+                                       [first.udn[:-1] + "6", first.udn, "uuid:invalid", "uuid:invalid"]):
+            sharing = MediaSharing(host=address, port=first.port, udn=udn, serial=serial)
+            self.addCleanup(sharing.close)
+        self.start("--name-port", str(first.port), *[arg for ip in addresses for arg in ("--xbox", ip)])
+        for address in addresses:
+            with contextlib.closing(Client(self.port, address)) as c:
+                self.assertEqual(c.ping(), b"ISVRokOK")
+        def named():
+            return all(c["name"] == "FABLE" for c in self.json("GET", "/api/state")["consoles"])
+        self.assertTrue(self.wait_for(named, 15))
+        self.assertEqual(self.console_count(), 4)
+        digest = hashlib.sha256(("NetDisc360/serial/v1" + first.serial).encode()).hexdigest()
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count(digest) == 2, 20))
+        self.assertNotIn(first.serial, self.saved_settings())
+        self.restart()
+        self.assertEqual(self.console_count(), 4)
+        report = json.dumps(self.json("GET", "/api/stats")["report"])
+        for value in (digest, first.serial, "FABLE", first.udn[5:].lower()):
+            self.assertNotIn(value, report)
+
+    def test_reports_known_consoles_across_restarts(self):
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000\nconsole2=127.0.0.2|1700000000\n")
+
+        def check_count(expected):
+            self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), expected)
+            self.assertEqual(self.json("GET", "/api/stats")["report"]["consoles"], expected)
+
+        self.start()
+        check_count(2)  # Neither console has connected since startup.
+        self.json("POST", "/api/settings", {"xboxes": "127.0.0.1, 127.0.0.3"})
+        check_count(3)  # One also remembered, one new, one still offline.
+        self.restart()
+        check_count(3)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 3)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()[0]))
+
+        self.json("POST", "/api/forget", {"address": "127.0.0.2"})
+        check_count(2)
+        self.json("POST", "/api/forget", {"address": "127.0.0.1"})
+        check_count(1)
+        with contextlib.closing(Client(self.port)) as client:
+            client.ping()
+            check_count(2)  # The forgotten console returned.
+
+    def test_sends_nothing_until_asked_then_only_totals(self):
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.start()
+        state = self.json("GET", "/api/state")
+        self.assertEqual(state["settings"]["statsShare"], "")
+        stats = self.json("GET", "/api/stats")
+        self.assertFalse(stats["asked"])
+        # The preview is what would go, with a stand-in id until there is one.
+        self.assertEqual(sorted(stats["report"]), ["consoles", "features", "gameStarts", "games", "hoursPlayed", "install", "kinds", "os", "peakMBps",
+                                                   "streamedGB", "tileMode", "v", "version"])
+        self.assertEqual(stats["report"]["kinds"], {"iso": 1, "extracted": 0, "god": 0, "compressed": 0, "xbox1": 0})
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        time.sleep(3)
+        self.assertEqual(self.reports(), [])
+        # Yes: a random id, and the report goes soon.
+        stats = self.json("POST", "/api/stats", {"share": True})
+        self.assertEqual(stats["share"], "yes")
+        install = stats["report"]["install"]
+        self.assertRegex(install, "^[0-9a-f]{32}$")
+        self.assertTrue(self.wait_for(lambda: self.reports(), 15))
+        sent = self.reports()[0]
+        self.assertEqual(sent, stats["report"] | {"games": sent["games"], "consoles": sent["consoles"]})
+        self.assertEqual(sent["games"], 1)
+        text = json.dumps(sent)
+        for private in ("Halo", "127.0.0.1", self.isos, "4D5307E6"):
+            self.assertNotIn(private, text)
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        everyone = self.json("GET", "/api/stats/everyone")
+        self.assertEqual(everyone["installs"], 1)
+        self.assertEqual(everyone["games"], 1)
+        # The choice and the id are kept, and the totals file is there.
+        self.restart()
+        self.assertEqual(self.json("GET", "/api/stats")["report"]["install"], install)
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(self.config), "stats.ini")))
+        # No: the id goes, and the Worker is asked to forget it.
+        stats = self.json("POST", "/api/stats", {"share": False})
+        self.assertEqual(stats["share"], "no")
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        self.assertTrue(self.wait_for(lambda: any(l == "forget /v1/report/" + install for l in self.seen), 10))
+        with open(self.config) as f:
+            text = f.read()
+        self.assertIn("stats_share=no", text)
+        self.assertNotIn(install, text)
+        self.assertEqual(self.call("POST", "/api/stats", {"share": "maybe"})[0], 400)
+
+
 @unittest.skipUnless(NODE, "needs node, for the sync Worker")
 class Sync(DashboardTest):
     """Sync between computers, against the sync Worker (sync/) run by
@@ -6608,6 +8945,28 @@ class Sync(DashboardTest):
         self.assertEqual(self.call("POST", "/api/sync/now", {})[0], 400)
         halo = [g for g in self.json("GET", "/api/games")["games"] if g["name"] == "Halo 3"][0]
         self.assertEqual(halo["plays"], 1)
+
+    def test_a_save_backup_too_large_to_sync_stays_here(self):
+        # SSX's saves make a backup of about 100 MB, more than the sync takes:
+        # it stays on this computer, told once, and the sync doesn't fail for it.
+        saves = os.path.join(self.folder, "Saves")
+        os.makedirs(saves)
+        big = "45410950_2026-11-02_20-00-00.zip"
+        with open(os.path.join(saves, big), "wb") as f:
+            f.truncate(100 << 20)
+        with open(os.path.join(saves, "4D5307E6_2026-11-02_20-00-00.zip"), "wb") as f:
+            f.write(self.save_zip("Halo 3"))
+        self.start()
+        self.json("POST", "/api/sync/connect", {"url": self.url, "key": SYNC_OWNER, "name": "Home PC"})
+        state = self.synced()
+        self.assertEqual((state["sync"]["failed"], state["sync"]["sent"]), (0, 1), state["sync"])
+        last = state["sync"]["last"]
+        time.sleep(1.1)  # A pass in a later second.
+        self.json("POST", "/api/sync/now", {})
+        state = self.synced(last)
+        self.assertEqual((state["sync"]["failed"], state["sync"]["sent"]), (0, 0), state["sync"])
+        told = [line["text"].split(" ", 1)[1] for line in self.json("GET", "/api/log?after=0")["lines"] if big in line["text"]]
+        self.assertEqual(told, ["Sync: saves/%s is kept on this computer only: at 100 MB it's more than the 95 MB a file can be in the sync." % big])
 
     def test_a_computer_can_be_taken_away(self):
         self.start()
