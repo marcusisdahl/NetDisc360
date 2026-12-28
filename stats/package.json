@@ -1,0 +1,15 @@
+{
+  "name": "netdisc360-stats",
+  "private": true,
+  "description": "NetDisc360's anonymous usage statistics on Cloudflare: totals that NetDisc360 sends once a day when the user agrees, and a public page with what everyone sent.",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.156.2"
+  }
+}

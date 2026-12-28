@@ -135,7 +135,7 @@ def build_server():
     sources = [os.path.join(ROOT, p) for p in ("server/main.cpp", "server/discs.cpp", "server/discmap.cpp", "server/xefu.cpp", "server/ftp.cpp",
                                                "server/web.cpp", "server/config.cpp", "server/backup.cpp", "server/update.cpp",
                                                "server/installed.cpp", "server/aurora.cpp", "server/auroradb.cpp", "server/titleupdates.cpp", "server/system.cpp", "server/saves.cpp", "server/wake.cpp",
-                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/health.cpp",
+                                               "server/party.cpp", "server/guests.cpp", "server/picture.cpp", "server/systemlink.cpp", "server/relay.cpp", "server/users.cpp", "server/http.cpp", "server/sync.cpp", "server/stats.cpp", "server/health.cpp",
                                                "server/compress.cpp", "server/codecs.cpp", "shared/library.cpp", "shared/isvr.cpp")]
     subprocess.run(["g++", "-std=c++11", "-O1", "-Wall", "-pthread", "-include", os.path.join(HERE, "posix_compat.h"),
                     "-o", SERVER] + sources, check=True)
@@ -8543,6 +8543,86 @@ class Dashboard(DashboardTest):
 
 NODE = shutil.which("node")
 SYNC_OWNER = "owner-key-for-the-sync-tests-0123"
+
+
+@unittest.skipUnless(NODE, "needs node, for the statistics Worker")
+class Statistics(DashboardTest):
+    """Anonymous usage statistics, against the statistics Worker (stats/)
+    run by tests/stats_worker.mjs with its storage in memory."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = subprocess.Popen([NODE, os.path.join(HERE, "stats_worker.mjs")],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        line = self.worker.stdout.readline()
+        self.assertTrue(line.startswith("listening "), line)
+        self.url = "http://127.0.0.1:%d" % int(line.split()[1])
+        self.seen = []
+        self.reader = threading.Thread(target=lambda: [self.seen.append(l.strip()) for l in self.worker.stdout], daemon=True)
+        self.reader.start()
+
+    def tearDown(self):
+        self.worker.kill()
+        self.worker.wait()
+        self.reader.join(5)
+        self.worker.stdout.close()
+        super().tearDown()
+
+    def start(self, *extra):
+        super().start("--stats-url", self.url, "--stats-delay", "1", *extra)
+
+    @staticmethod
+    def wait_for(condition, seconds):
+        deadline = time.time() + seconds
+        while not condition() and time.time() < deadline:
+            time.sleep(0.2)
+        return condition()
+
+    def reports(self):
+        return [json.loads(l[7:]) for l in list(self.seen) if l.startswith("report ")]
+
+    def test_sends_nothing_until_asked_then_only_totals(self):
+        self.add_iso("Halo 3.iso", 0x1A2B3C4D, 0x4D5307E6)
+        self.start()
+        state = self.json("GET", "/api/state")
+        self.assertEqual(state["settings"]["statsShare"], "")
+        stats = self.json("GET", "/api/stats")
+        self.assertFalse(stats["asked"])
+        # The preview is what would go, with a stand-in id until there is one.
+        self.assertEqual(sorted(stats["report"]), ["consoles", "gameStarts", "games", "install", "os", "streamedGB", "v", "version"])
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        time.sleep(3)
+        self.assertEqual(self.reports(), [])
+        # Yes: a random id, and the report goes soon.
+        stats = self.json("POST", "/api/stats", {"share": True})
+        self.assertEqual(stats["share"], "yes")
+        install = stats["report"]["install"]
+        self.assertRegex(install, "^[0-9a-f]{32}$")
+        self.assertTrue(self.wait_for(lambda: self.reports(), 15))
+        sent = self.reports()[0]
+        self.assertEqual(sent, stats["report"] | {"games": sent["games"], "consoles": sent["consoles"]})
+        self.assertEqual(sent["games"], 1)
+        text = json.dumps(sent)
+        for private in ("Halo", "127.0.0.1", self.isos, "4D5307E6"):
+            self.assertNotIn(private, text)
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        everyone = self.json("GET", "/api/stats/everyone")
+        self.assertEqual(everyone["installs"], 1)
+        self.assertEqual(everyone["games"], 1)
+        # The choice and the id are kept, and the totals file is there.
+        self.restart()
+        self.assertEqual(self.json("GET", "/api/stats")["report"]["install"], install)
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(self.config), "stats.ini")))
+        # No: the id goes, and the Worker is asked to forget it.
+        stats = self.json("POST", "/api/stats", {"share": False})
+        self.assertEqual(stats["share"], "no")
+        self.assertEqual(stats["report"]["install"], "0" * 32)
+        self.assertTrue(self.wait_for(lambda: any(l == "forget /v1/report/" + install for l in self.seen), 10))
+        with open(self.config) as f:
+            text = f.read()
+        self.assertIn("stats_share=no", text)
+        self.assertNotIn(install, text)
+        self.assertEqual(self.call("POST", "/api/stats", {"share": "maybe"})[0], 400)
 
 
 @unittest.skipUnless(NODE, "needs node, for the sync Worker")

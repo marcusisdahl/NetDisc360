@@ -448,6 +448,18 @@ button.pill.tu:disabled { opacity: .6; cursor: default; }
 .log .warn { color: var(--warn); }
 .log .xbox { color: var(--info); font-weight: 600; }
 
+/* Statistics */
+.sbars { display: flex; flex-direction: column; gap: 7px; }
+.sbar { display: grid; grid-template-columns: minmax(7em, 10em) minmax(0, 1fr) 3.5em; gap: 10px; align-items: center; font-size: 13.5px; }
+.sbar i { display: block; height: 9px; border-radius: 5px; background: var(--s2); min-width: 2px; }
+.sbar span:last-child { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.sdays { display: flex; align-items: flex-end; gap: 3px; height: 90px; border-bottom: 1px solid var(--chart-grid); }
+.sdays i { flex: 1; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 1px; }
+.saxis { display: flex; justify-content: space-between; color: var(--faint); font-size: 12px; margin-top: 4px; }
+.sreport { margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--field); font-size: 12.5px; overflow: auto; white-space: pre; }
+.sfacts { margin: 0; padding-left: 20px; }
+.sfacts li { margin: 3px 0; }
+
 /* The setup wizard */
 .wizard { flex: 1; min-height: 100vh; display: grid; place-items: center; padding: 28px 20px; }
 .wz-card { width: min(980px, 100%); height: min(700px, calc(100vh - 56px)); display: grid; grid-template-columns: 240px minmax(0, 1fr); overflow: hidden; }
@@ -1370,6 +1382,7 @@ const Nav = [
   ['health', 'Health', 'activity'],
   ['folders', 'Game folders', 'folder'],
   ['log', 'Log', 'scroll-text'],
+  ['stats', 'Statistics', 'chart-column'],
   ['settings', 'Settings', 'settings'],
 ];
 
@@ -1396,6 +1409,7 @@ async function refresh() {
     } else {
       if (!$('.side')) frame();
       updateFrame();
+      if (statsWanted()) askStats();
       if (view && view.update) view.update();
       for (const f of live) f();
     }
@@ -5531,6 +5545,108 @@ function confirmBox(title, text, ok, danger) {
   });
 }
 
+// Statistics -------------------------------------------------------------------------
+// Anonymous usage statistics (server/stats.h): asked once, shown in full in
+// Settings, Statistics; this page has this NetDisc360's own numbers and
+// everyone's totals from the statistics Worker (stats/).
+
+const StatsSystems = { 'windows-11': 'Windows 11', 'windows-10': 'Windows 10', windows: 'Windows (older)', docker: 'Docker', linux: 'Linux', macos: 'macOS', other: 'Other' };
+const StatsFacts = [
+  'install: a random id, so one NetDisc360 counts once',
+  'version and os: NetDisc360\u2019s version and the kind of system (like Windows 11 or Docker)',
+  'games and consoles: how many games are in your folders and how many consoles use them',
+  'streamedGB and gameStarts: how much has been streamed to your consoles and how many games they started, in all',
+];
+let statsAskedHere = false;
+const statsWanted = () => !statsAskedHere && S.settings.statsOn && S.settings.saved && S.settings.statsShare === '' && !$('.modal-back');
+// GB as the Worker counts them (1,000,000,000 bytes).
+const gbText = gb => gb >= 1000 ? (gb / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' TB' : gb.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' GB';
+async function shareStats(yes) {
+  const r = await api('stats', { share: yes });
+  await refresh();
+  return r;
+}
+function statsSent(r) {
+  if (r.error) return h('span.pill.warn', ic('triangle-alert', 'sm'), 'Not sent: ' + r.error);
+  if (r.lastOk) return h('span.pill.good', ic('circle-check', 'sm'), 'Sent ' + ago(r.lastOk));
+  return h('span.pill', ic('clock', 'sm'), 'Sent within 10 minutes of the start, then once a day');
+}
+// The question, with Yes and No as easy as each other and neither chosen
+// before; closed without an answer, nothing is sent and it's asked again
+// the next time the dashboard opens.
+function askStats() {
+  statsAskedHere = true;
+  modal('Help make NetDisc360 better', close => {
+    const pick = async yes => {
+      try { await shareStats(yes); close(); toast(yes ? 'Thanks! Anonymous statistics are shared' : 'Nothing will be shared'); }
+      catch (e) { toast(e.message, true); }
+    };
+    return [
+      h('div.modal-body',
+        h('p', { style: { marginTop: 0 } }, 'May NetDisc360 send a few anonymous totals once a day? They show how it\u2019s used, so we know what to work on next.'),
+        h('ul.sfacts', h('li', 'How many games and consoles you have'), h('li', 'How much has been streamed and how many games were started'), h('li', 'NetDisc360\u2019s version and the kind of system')),
+        h('p', 'Never game names, gamertags, console names, folders or addresses.'),
+        h('p.muted', { style: { marginBottom: 0 } }, 'Change it any time in Settings, Statistics, which shows exactly what is sent.')),
+      h('div.modal-foot', h('span.note'),
+        h('button.btn', { onclick: () => pick(false) }, 'No, don\u2019t share'),
+        h('button.btn.primary', { onclick: () => pick(true) }, 'Yes, share anonymous stats')),
+    ];
+  }, true);
+}
+
+Pages.stats = root => {
+  const mine = h('div.grid.tiles'), sharing = h('div'), everyone = h('div.stack');
+  root.append(header('Statistics', 'Your NetDisc360 in numbers, and everyone\u2019s who shares.'),
+    h('div.stack', mine,
+      h('div.card', h('div.card-head', ic('chart-column'), h('h2', 'Sharing'), h('span.right', h('a.btn.small', { href: '#settings/stats' }, 'Change in Settings', ic('chevron-right', 'sm')))), h('div.card-body', sharing)),
+      everyone));
+  const tile = (icon, label, value, note) => h('div.card.tile', h('div.label', ic(icon, 'sm'), label), h('div.value', value), h('div.note', note || '\u00a0'));
+  const bars = (list, label) => {
+    const most = Math.max(1, ...list.map(x => x.count));
+    return list.length ? h('div.sbars', list.map(x => h('div.sbar', h('span', label(x.name)), h('div', h('i', { style: { width: (x.count / most * 100) + '%' } })), h('span', x.count.toLocaleString()))))
+      : h('p.muted', { style: { margin: 0 } }, 'Nothing yet.');
+  };
+  let mineKey = '';
+  function drawMine(r) {
+    const key = JSON.stringify([r.here, r.share, r.lastOk, r.error, S.library.games, S.consoles.length]);
+    if (key === mineKey) return;
+    mineKey = key;
+    fill(mine,
+      tile('gamepad-2', 'Games', S.library.games.toLocaleString(), 'in your game folders'),
+      tile('monitor', 'Consoles', String(S.consoles.length), 'known to this NetDisc360'),
+      tile('arrow-down', 'Streamed', bytes(r.here.streamed), 'since ' + fullDate(r.here.since).split(',')[0]),
+      tile('play', 'Games started', r.here.gameStarts.toLocaleString(), 'from this NetDisc360'));
+    fill(sharing, r.share === 'yes' ? h('div.setting', h('div.text', h('div.title', 'You share anonymous statistics'), h('div.help', 'Thank you. Only the totals shown in Settings, Statistics are sent.')), statsSent(r))
+      : h('div.setting', h('div.text', h('div.title', r.share === 'no' ? 'You don\u2019t share statistics' : 'You haven\u2019t chosen yet'), h('div.help', 'Nothing is sent. Your own numbers above stay on this computer.')),
+          r.share === 'no' ? h('span.pill', ic('circle', 'sm'), 'Not sharing') : h('button.btn.primary', { onclick: askStats }, 'Choose now')));
+  }
+  async function loadMine() { try { drawMine(await api('stats')); } catch (e) { fill(sharing, h('p.muted', e.message)); } }
+  async function loadEveryone() {
+    fill(everyone, h('div.card', h('div.card-body', h('p.muted', { style: { margin: 0 } }, 'Loading everyone\u2019s totals\u2026'))));
+    try {
+      const s = await api('stats/everyone');
+      fill(everyone,
+        h('div.card', h('div.card-head', ic('users'), h('h2', 'Everyone using NetDisc360'), h('span.sub', 'who share, last ' + s.days + ' days')),
+          h('div.card-body', h('div.grid.tiles',
+            tile('hard-drive', 'Installs', s.installs.toLocaleString()), tile('gamepad-2', 'Games', s.games.toLocaleString()),
+            tile('monitor', 'Consoles', s.consoles.toLocaleString()), tile('arrow-down', 'Streamed', gbText(s.streamedGB), plural(s.gameStarts, 'game') + ' started')))),
+        h('div.card', h('div.card-head', ic('calendar-clock'), h('h2', 'Installs that reported each day')),
+          h('div.card-body', h('div.sdays', s.daily.map(d => h('i', { title: d.day + ': ' + d.installs, style: { height: (d.installs / Math.max(1, ...s.daily.map(x => x.installs)) * 100) + '%' } }))),
+            h('div.saxis', h('span', s.daily.length ? s.daily[0].day : ''), h('span', 'today')))),
+        h('div.grid.two',
+          h('div.card', h('div.card-head', ic('tag'), h('h2', 'Versions')), h('div.card-body', bars(s.versions, v => 'v' + v))),
+          h('div.card', h('div.card-head', ic('computer'), h('h2', 'Systems')), h('div.card-body', bars(s.systems, o => StatsSystems[o] || o)))));
+    } catch (e) {
+      fill(everyone, h('div.card', h('div.card-body', h('div.setting',
+        h('div.text', h('div.title', h('span.pill.warn', ic('triangle-alert', 'sm'), 'Everyone\u2019s totals couldn\u2019t be loaded')), h('div.help', e.message)),
+        h('button.btn', { onclick: loadEveryone }, ic('refresh-cw', 'sm'), 'Try again')))));
+    }
+  }
+  loadMine(); loadEveryone();
+  let ticks = 0;
+  return { update() { if (++ticks % 10 === 0) loadMine(); } };
+};
+
 // Settings ---------------------------------------------------------------------------
 
 const Sections = [
@@ -5539,6 +5655,7 @@ const Sections = [
   ['updates', 'Updates', 'refresh-cw'],
   ['backups', 'Backups', 'archive'],
   ['sync', 'Sync', 'folder-sync'],
+  ['stats', 'Statistics', 'chart-column'],
   ['windows', 'Windows', 'power'],
   ['about', 'About', 'info'],
 ];
@@ -5866,6 +5983,27 @@ Pages.settings = root => {
         draw();
       },
     };
+  };
+
+  Parts.stats = () => {
+    const draw = r => {
+      const choice = v => h('label.radio', h('input', { type: 'radio', name: 'stats-share', checked: r.share === v, onchange: async () => {
+        try { draw(await shareStats(v === 'yes')); toast('Saved'); } catch (e) { toast(e.message, true); }
+      } }), h('div', h('div.title', v === 'yes' ? 'Share anonymous statistics' : 'Don\u2019t share'),
+        h('div.help', v === 'yes' ? 'The totals below go once a day. Turn it off any time.' : 'Nothing is sent. Numbers sent before are removed from everyone\u2019s totals.')));
+      fill(body,
+        head('Statistics', 'Help make NetDisc360 better by sharing a few anonymous totals. Your own numbers are on the Statistics page either way.'),
+        card('chart-column', 'Anonymous statistics', null,
+          h('div.form', choice('yes'), choice('no')),
+          r.share === 'yes' ? row('Last sent', statsSent(r), null) : null),
+        card('file-text', 'What is sent', 'exactly this, once a day',
+          h('pre.sreport.mono', JSON.stringify(r.report, null, 2)),
+          h('ul.sfacts', { style: { marginTop: '12px' } }, StatsFacts.map(t => h('li', t))),
+          h('p.muted', { style: { margin: '10px 0 0' } }, 'Never sent: game names, gamertags, console names, folders, passwords or addresses. The install id is random and is thrown away when you stop sharing. ',
+            r.url ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, 'See everyone\u2019s totals') : null)));
+    };
+    fill(body, head('Statistics', null), h('p.muted', 'Loading\u2026'));
+    api('stats').then(draw).catch(e => fill(body, head('Statistics', null), h('p.muted', e.message)));
   };
 
   Parts.backups = () => {
