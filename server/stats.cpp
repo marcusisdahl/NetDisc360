@@ -21,7 +21,9 @@ std::mutex Lock;
 std::string File_;
 std::atomic<unsigned long long> StreamedBytes(0);
 std::atomic<long long> GameStarts(0);
+std::atomic<unsigned long long> PeakBytes(0);
 long long Began = 0;
+unsigned long long KeptPeak = 0;
 unsigned long long KeptBytes = 0;
 long long KeptStarts = -1;
 const double Seconds = 20;
@@ -50,13 +52,20 @@ void Open(const std::string& file) {
     if(!file.empty() && f.Load(file)) {
         StreamedBytes=(unsigned long long)std::max(0LL,f.Number("streamed_bytes",0));
         GameStarts=std::max(0LL,f.Number("game_starts",0));
+        PeakBytes=(unsigned long long)std::max(0LL,f.Number("peak_bytes_per_second",0));
+        KeptPeak=PeakBytes;
         Began=f.Number("since",0);
     }
     if(Began<=0) { Began=(long long)time(NULL); KeptStarts=-1; }
     else { KeptBytes=StreamedBytes; KeptStarts=GameStarts; }
 }
 
-void AddStreamed(unsigned long long bytes) { StreamedBytes+=bytes; }
+void AddStreamed(unsigned long long bytes) {
+    StreamedBytes+=bytes;
+    unsigned long long was=PeakBytes;
+    while(bytes>was && !PeakBytes.compare_exchange_weak(was,bytes)) {}
+}
+double PeakRate() { return double(PeakBytes.load()); }
 void AddStart() { ++GameStarts; }
 unsigned long long Streamed() { return StreamedBytes; }
 long long Starts() { return GameStarts; }
@@ -66,12 +75,14 @@ void Keep() {
     std::lock_guard<std::mutex> hold(Lock);
     const unsigned long long bytes=StreamedBytes;
     const long long starts=GameStarts;
-    if(File_.empty() || (bytes==KeptBytes && starts==KeptStarts)) return;
+    const unsigned long long peak=PeakBytes;
+    if(File_.empty() || (bytes==KeptBytes && starts==KeptStarts && peak==KeptPeak)) return;
     config::File f;
     f.Set("since",std::to_string(Began));
     f.Set("streamed_bytes",std::to_string(bytes));
     f.Set("game_starts",std::to_string(starts));
-    if(f.Save(File_)) { KeptBytes=bytes; KeptStarts=starts; }
+    f.Set("peak_bytes_per_second",std::to_string(peak));
+    if(f.Save(File_)) { KeptBytes=bytes; KeptStarts=starts; KeptPeak=peak; }
 }
 
 std::string System(bool docker) {
@@ -103,7 +114,15 @@ std::string Report(const Facts& facts) {
     j.Open('{').Set("v",1).Set("install",facts.install).Set("version",facts.version).Set("os",facts.system);
     j.Set("games",facts.games).Set("consoles",facts.consoles);
     j.Set("streamedGB",double((long long)(Streamed()/100000000ull))/10.0);  // In tenths of a GB, rounded down.
-    j.Set("gameStarts",Starts()).Close('}');
+    j.Set("gameStarts",Starts());
+    j.Key("kinds").Open('{').Set("iso",facts.iso).Set("extracted",facts.extracted).Set("god",facts.god)
+     .Set("compressed",facts.compressed).Set("xbox1",facts.xbox1).Close('}');
+    j.Set("hoursPlayed",facts.hoursPlayed);
+    j.Set("peakMBps",double((long long)(PeakRate()/100000.0))/10.0);  // In tenths of a MB (1,000,000 bytes) a second.
+    j.Set("tileMode",facts.tileMode);
+    j.Key("features").Open('[');
+    for(size_t i=0;i<facts.features.size();++i) j.String(facts.features[i]);
+    j.Close(']').Close('}');
     return j.Text();
 }
 

@@ -5556,7 +5556,24 @@ const StatsFacts = [
   'version and os: NetDisc360\u2019s version and the kind of system (like Windows 11 or Docker)',
   'games and consoles: how many games are in your folders and how many consoles use them',
   'streamedGB and gameStarts: how much has been streamed to your consoles and how many games they started, in all',
+  'kinds: how many of your games are ISOs, extracted, Games on Demand, compressed and original Xbox games',
+  'hoursPlayed and peakMBps: hours played in all, and the most streamed in one second',
+  'tileMode and features: how new consoles get the games, and which settings are on (like sync or save backups)',
 ];
+// The names of what the report counts, as people read them.
+const StatsKinds = { iso: 'ISO', extracted: 'Extracted', god: 'Games on Demand', compressed: 'Compressed', xbox1: 'Original Xbox' };
+const StatsFeatures = { tray: 'Runs in the tray', password: 'Dashboard password', otherDevices: 'Open to other devices', sync: 'Sync between computers', saveBackups: 'Save backups',
+  savesFollow: 'Saves follow the profile', tuAuto: 'Title updates by themselves', updateCheck: 'Looks for updates', updateAuto: 'Installs updates by itself',
+  auroraScripts: 'Aurora scripts', tidyAurora: 'Tidies Aurora\u2019s list', autoOff: 'Turns consoles off', showName: 'Shows console names', skipInstalled: 'Leaves out installed games', wake: 'Wake this PC' };
+const StatsModes = { folder: 'Folders', god: 'Games on Demand', none: 'Not added' };
+// What would be sent, as it is.
+async function statsPreview() {
+  try {
+    const r = await api('stats');
+    modal('What is sent', close => [h('div.modal-body', h('pre.sreport.mono', JSON.stringify(r.report, null, 2)), h('ul.sfacts', { style: { marginTop: '12px' } }, StatsFacts.map(t => h('li', t)))),
+      h('div.modal-foot', h('span.note'), h('button.btn.primary', { onclick: close }, 'Close'))]);
+  } catch (e) { toast(e.message, true); }
+}
 let statsAskedHere = false;
 const statsWanted = () => !statsAskedHere && S.settings.statsOn && S.settings.saved && S.settings.statsShare === '' && !$('.modal-back');
 // GB as the Worker counts them (1,000,000,000 bytes).
@@ -5571,9 +5588,9 @@ function statsSent(r) {
   if (r.lastOk) return h('span.pill.good', ic('circle-check', 'sm'), 'Sent ' + ago(r.lastOk));
   return h('span.pill', ic('clock', 'sm'), 'Sent within 10 minutes of the start, then once a day');
 }
-// The question, with Yes and No as easy as each other and neither chosen
-// before; closed without an answer, nothing is sent and it's asked again
-// the next time the dashboard opens.
+// The question for those who skipped the setup wizard's (or set up before
+// it was there): Share is the main button, No thanks a plain one. Closed
+// without an answer, nothing is sent and it's asked again next time.
 function askStats() {
   statsAskedHere = true;
   modal('Help make NetDisc360 better', close => {
@@ -5584,12 +5601,14 @@ function askStats() {
     return [
       h('div.modal-body',
         h('p', { style: { marginTop: 0 } }, 'May NetDisc360 send a few anonymous totals once a day? They show how it\u2019s used, so we know what to work on next.'),
-        h('ul.sfacts', h('li', 'How many games and consoles you have'), h('li', 'How much has been streamed and how many games were started'), h('li', 'NetDisc360\u2019s version and the kind of system')),
+        h('ul.sfacts', h('li', 'How many games and consoles you have, and what kind of games (ISO, extracted, Games on Demand, compressed, original Xbox)'),
+          h('li', 'How much has been streamed, the top speed, how many games were started and the hours played'),
+          h('li', 'NetDisc360\u2019s version, the kind of system and which features are on')),
         h('p', 'Never game names, gamertags, console names, folders or addresses.'),
         h('p.muted', { style: { marginBottom: 0 } }, 'Change it any time in Settings, Statistics, which shows exactly what is sent.')),
       h('div.modal-foot', h('span.note'),
-        h('button.btn', { onclick: () => pick(false) }, 'No, don\u2019t share'),
-        h('button.btn.primary', { onclick: () => pick(true) }, 'Yes, share anonymous stats')),
+        h('button.btn.ghost', { onclick: () => pick(false) }, 'No thanks'),
+        h('button.btn.primary', { onclick: () => pick(true) }, 'Share anonymous stats')),
     ];
   }, true);
 }
@@ -5629,13 +5648,17 @@ Pages.stats = root => {
         h('div.card', h('div.card-head', ic('users'), h('h2', 'Everyone using NetDisc360'), h('span.sub', 'who share, last ' + s.days + ' days')),
           h('div.card-body', h('div.grid.tiles',
             tile('hard-drive', 'Installs', s.installs.toLocaleString()), tile('gamepad-2', 'Games', s.games.toLocaleString()),
-            tile('monitor', 'Consoles', s.consoles.toLocaleString()), tile('arrow-down', 'Streamed', gbText(s.streamedGB), plural(s.gameStarts, 'game') + ' started')))),
+            tile('monitor', 'Consoles', s.consoles.toLocaleString()), tile('arrow-down', 'Streamed', gbText(s.streamedGB), plural(s.gameStarts, 'game') + ' started'),
+            tile('clock', 'Hours played', (s.hoursPlayed || 0).toLocaleString()), tile('gauge', 'Top speed', (s.peakMBps || 0).toLocaleString() + ' MB/s', 'the fastest install')))),
         h('div.card', h('div.card-head', ic('calendar-clock'), h('h2', 'Installs that reported each day')),
           h('div.card-body', h('div.sdays', s.daily.map(d => h('i', { title: d.day + ': ' + d.installs, style: { height: (d.installs / Math.max(1, ...s.daily.map(x => x.installs)) * 100) + '%' } }))),
             h('div.saxis', h('span', s.daily.length ? s.daily[0].day : ''), h('span', 'today')))),
         h('div.grid.two',
           h('div.card', h('div.card-head', ic('tag'), h('h2', 'Versions')), h('div.card-body', bars(s.versions, v => 'v' + v))),
-          h('div.card', h('div.card-head', ic('computer'), h('h2', 'Systems')), h('div.card-body', bars(s.systems, o => StatsSystems[o] || o)))));
+          h('div.card', h('div.card-head', ic('computer'), h('h2', 'Systems')), h('div.card-body', bars(s.systems, o => StatsSystems[o] || o)))),
+        h('div.grid.two',
+          h('div.card', h('div.card-head', ic('library'), h('h2', 'Kinds of games')), h('div.card-body', bars(Object.entries(s.kinds || {}).filter(([, n]) => n).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count), k => StatsKinds[k] || k))),
+          h('div.card', h('div.card-head', ic('settings'), h('h2', 'Features in use'), h('span.sub', 'installs with each on')), h('div.card-body', bars(s.features || [], f => StatsFeatures[f] || f)))));
     } catch (e) {
       fill(everyone, h('div.card', h('div.card-body', h('div.setting',
         h('div.text', h('div.title', h('span.pill.warn', ic('triangle-alert', 'sm'), 'Everyone\u2019s totals couldn\u2019t be loaded')), h('div.help', e.message)),
@@ -6593,8 +6616,12 @@ WizardParts.extras = body => {
       wzRow('Look for updates', 'Asks GitHub now and then for a new NetDisc360. Nothing about you or your games is sent.', wzToggle(st.updateCheck, flip('updateCheck'))),
       S.update.how === 'app' ? wzRow('Install updates by themselves', 'When no console is playing. Your settings are backed up first.', wzToggle(st.updateAuto, flip('updateAuto'))) : null,
       S.files.settings ? wzRow('Back up the settings every week', 'Your folders, consoles and logins, in case. Never your games.', wzToggle(st.backupEvery > 0, (v, i) => save({ backupEvery: v ? 7 : 0 }).then(ok => { if (!ok) i.checked = !v; }))) : null,
-      wzRow('Cover art on this page', 'Loaded by this browser from the XboxUnity archive on GitHub.', wzToggle(showCovers(), v => store('covers', v ? 'on' : 'off')))));
-  return {};
+      wzRow('Cover art on this page', 'Loaded by this browser from the XboxUnity archive on GitHub.', wzToggle(showCovers(), v => store('covers', v ? 'on' : 'off'))),
+      st.statsOn && st.saved ? wzRow('Share anonymous statistics', ['A few totals once a day, like how many games and consoles you have and how much you stream, so we know what to make better. Never game names, gamertags or addresses. ',
+        h('a', { href: '#settings/stats', onclick: e => { e.preventDefault(); statsPreview(); } }, 'See what is sent')],
+        wzToggle(st.statsShare !== 'no', (v, i) => shareStats(v).catch(e => { i.checked = !v; toast(e.message, true); }))) : null));
+  // On unless turned off: taken as yes when this step is left with Continue.
+  return { async next() { if (S.settings.statsOn && S.settings.saved && S.settings.statsShare === '') await shareStats(true); } };
 };
 
 WizardParts.done = body => {

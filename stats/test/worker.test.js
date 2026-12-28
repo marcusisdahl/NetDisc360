@@ -15,7 +15,10 @@ function setup() {
 }
 
 const id = (n) => n.toString(16).padStart(32, "0");
-const report = (n, more = {}) => ({ v: 1, install: id(n), version: "1.2.0", os: "windows-11", games: 100, consoles: 2, streamedGB: 12.34, gameStarts: 7, ...more });
+const report = (n, more = {}) => ({
+  v: 1, install: id(n), version: "1.2.0", os: "windows-11", games: 100, consoles: 2, streamedGB: 12.34, gameStarts: 7,
+  kinds: { iso: 80, extracted: 10, god: 5, compressed: 5, xbox1: 3 }, hoursPlayed: 40, peakMBps: 22.5, tileMode: "folder", features: ["tray", "sync"], ...more,
+});
 
 test("takes a report and adds everyone up", async () => {
   const { call } = setup();
@@ -28,6 +31,11 @@ test("takes a report and adds everyone up", async () => {
   assert.equal(s.streamedGB, 13.3);
   assert.equal(s.gameStarts, 14);
   assert.deepEqual(s.systems, [{ name: "docker", count: 1 }, { name: "windows-11", count: 1 }]);
+  assert.equal(s.hoursPlayed, 80);
+  assert.equal(s.peakMBps, 22.5);
+  assert.deepEqual(s.kinds, { iso: 160, extracted: 20, god: 10, compressed: 10, xbox1: 6 });
+  assert.deepEqual(s.features, [{ name: "sync", count: 2 }, { name: "tray", count: 2 }]);
+  assert.deepEqual(s.tileModes, [{ name: "folder", count: 2 }]);
   assert.equal(s.daily.length, 30);
   assert.deepEqual(s.daily.at(-1), { day: "2026-12-28", installs: 2 });
 });
@@ -36,7 +44,8 @@ test("refuses anything a report doesn't hold", async () => {
   const { call, storage } = setup();
   for (const bad of [
     report(1, { gamertag: "Marcus" }), report(1, { games: "100" }), report(1, { games: -1 }), report(1, { os: "Windows 11 Pro" }),
-    report(1, { install: "not-hex" }), report(1, { version: "1.2 beta" }), report(1, { v: 2 }), report(1, { streamedGB: -1 }),
+    report(1, { install: "not-hex" }), report(1, { features: ["tray", "tray"] }), report(1, { features: ["gamertag"] }),
+    report(1, { kinds: { iso: 1, names: 2 } }), report(1, { tileMode: "x" }), report(1, { peakMBps: "fast" }), report(1, { version: "1.2 beta" }), report(1, { v: 2 }), report(1, { streamedGB: -1 }),
     [1, 2], "not json", "x".repeat(3000),
   ]) assert.equal((await call("POST", "/v1/report", bad)).status, 400, JSON.stringify(bad).slice(0, 60));
   assert.equal(storage.data.size, 0);

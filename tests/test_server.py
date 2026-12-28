@@ -8589,7 +8589,9 @@ class Statistics(DashboardTest):
         stats = self.json("GET", "/api/stats")
         self.assertFalse(stats["asked"])
         # The preview is what would go, with a stand-in id until there is one.
-        self.assertEqual(sorted(stats["report"]), ["consoles", "gameStarts", "games", "install", "os", "streamedGB", "v", "version"])
+        self.assertEqual(sorted(stats["report"]), ["consoles", "features", "gameStarts", "games", "hoursPlayed", "install", "kinds", "os", "peakMBps",
+                                                   "streamedGB", "tileMode", "v", "version"])
+        self.assertEqual(stats["report"]["kinds"], {"iso": 1, "extracted": 0, "god": 0, "compressed": 0, "xbox1": 0})
         self.assertEqual(stats["report"]["install"], "0" * 32)
         time.sleep(3)
         self.assertEqual(self.reports(), [])

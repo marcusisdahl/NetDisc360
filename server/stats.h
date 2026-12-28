@@ -14,6 +14,7 @@
 // made when the user says yes and dropped (and forgotten by the Worker)
 // when they say no.
 #include <string>
+#include <vector>
 
 namespace stats {
 
@@ -22,6 +23,7 @@ void Open(const std::string& file);
 void AddStreamed(unsigned long long bytes);
 void AddStart();
 unsigned long long Streamed();
+double PeakRate();  // The most streamed to all consoles together in a second, in bytes.
 long long Starts();
 long long Since();  // When the totals began (Unix time).
 // Writes the totals if they changed since the last write.
@@ -36,7 +38,12 @@ std::string NewInstall();
 struct Facts {
     std::string install, version, system;
     long long games, consoles;
-    Facts() : games(0), consoles(0) {}
+    // Games by kind: iso, extracted, god (Games on Demand), compressed, xbox1 (original Xbox).
+    long long iso, extracted, god, compressed, xbox1;
+    long long hoursPlayed;   // All play time on this computer, in whole hours.
+    std::string tileMode;    // How new consoles get the games: folder, god or none.
+    std::vector<std::string> features;  // Which of the Worker's known features are on.
+    Facts() : games(0), consoles(0), iso(0), extracted(0), god(0), compressed(0), xbox1(0), hoursPlayed(0) {}
 };
 // The report as it is sent: JSON with only these fields.
 std::string Report(const Facts& facts);

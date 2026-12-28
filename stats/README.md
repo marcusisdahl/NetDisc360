@@ -1,7 +1,8 @@
 # Anonymous usage statistics
 
-When you say yes on NetDisc360's dashboard (it asks once; **Settings,
-Statistics** changes it any time), NetDisc360 sends a few totals once a day
+When sharing is on (the setup wizard's last step has it on; turn it off
+there or any time in **Settings, Statistics**; those who skip the wizard are
+asked once on the dashboard), NetDisc360 sends a few totals once a day
 to this small Cloudflare Worker, which adds up everyone's and shows them on a
 public page and on the dashboard's **Statistics** page.
 
@@ -18,7 +19,12 @@ Exactly this, which **Settings, Statistics** shows as it is:
   "games": 312,
   "consoles": 3,
   "streamedGB": 841.5,
-  "gameStarts": 210
+  "gameStarts": 210,
+  "kinds": { "iso": 280, "extracted": 12, "god": 15, "compressed": 5, "xbox1": 9 },
+  "hoursPlayed": 431,
+  "peakMBps": 23.4,
+  "tileMode": "folder",
+  "features": ["tray", "password", "saveBackups", "savesFollow", "tuAuto", "updateCheck", "auroraScripts", "showName", "skipInstalled", "wake"]
 }
 ```
 
@@ -26,6 +32,11 @@ Exactly this, which **Settings, Statistics** shows as it is:
   no. It only keeps one NetDisc360 from counting twice.
 - `os`: one of `windows-11`, `windows-10`, `windows`, `docker`, `linux`,
   `macos`, `other`.
+- `kinds`: how many games are ISOs, extracted, Games on Demand, compressed
+  and original Xbox games. `hoursPlayed`: all play time on that computer.
+  `peakMBps`: the most streamed to all consoles in one second.
+- `tileMode` and `features`: how new consoles get the games, and which
+  settings are on, from a fixed list (see `FEATURES` in `src/worker.js`).
 - `streamedGB` and `gameStarts`: since NetDisc360 started counting (kept in
   `stats.ini` next to its settings), whatever you chose.
 

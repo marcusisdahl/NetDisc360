@@ -5,7 +5,8 @@
 // and the dashboard's Statistics page.
 //
 //   POST   /v1/report         {v, install, version, os, games, consoles,
-//                             streamedGB, gameStarts}  -> 204
+//                             streamedGB, gameStarts, kinds, hoursPlayed,
+//                             peakMBps, tileMode, features}  -> 204
 //   DELETE /v1/report/<id>    forget an install (its user said no) -> 204
 //   GET    /v1/summary        everyone's totals (installs seen in 30 days)
 //
@@ -22,7 +23,11 @@
 //   n:<day>       how many new installs that day (capped, so a flood of
 //                 made-up ids can't swamp the totals)
 
-export const FIELDS = ["v", "install", "version", "os", "games", "consoles", "streamedGB", "gameStarts"];
+export const FIELDS = ["v", "install", "version", "os", "games", "consoles", "streamedGB", "gameStarts", "kinds", "hoursPlayed", "peakMBps", "tileMode", "features"];
+export const KINDS = ["iso", "extracted", "god", "compressed", "xbox1"];
+export const TILE_MODES = ["folder", "god", "none"];
+export const FEATURES = ["tray", "password", "otherDevices", "sync", "saveBackups", "savesFollow", "tuAuto", "updateCheck", "updateAuto",
+  "auroraScripts", "tidyAurora", "autoOff", "showName", "skipInstalled", "wake"];
 export const SYSTEMS = ["windows-11", "windows-10", "windows", "docker", "linux", "macos", "other"];
 const INSTALL = /^[0-9a-f]{32}$/;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/;
@@ -58,11 +63,25 @@ export function check(body) {
   if (!whole(body.consoles, 1000)) return { error: "Bad number of consoles." };
   if (typeof body.streamedGB !== "number" || !(body.streamedGB >= 0) || body.streamedGB > 1e7) return { error: "Bad amount streamed." };
   if (!whole(body.gameStarts, 10000000)) return { error: "Bad number of game starts." };
+  // Added later: each may be missing, but if there it's checked as strictly.
+  const kinds = {};
+  if (body.kinds !== undefined) {
+    if (!body.kinds || typeof body.kinds !== "object" || Array.isArray(body.kinds)) return { error: "Bad kinds." };
+    for (const key of Object.keys(body.kinds)) if (!KINDS.includes(key) || !whole(body.kinds[key], 1000000)) return { error: "Bad kinds." };
+    for (const key of KINDS) kinds[key] = body.kinds[key] || 0;
+  }
+  if (body.hoursPlayed !== undefined && !whole(body.hoursPlayed, 10000000)) return { error: "Bad hours played." };
+  if (body.peakMBps !== undefined && (typeof body.peakMBps !== "number" || !(body.peakMBps >= 0) || body.peakMBps > 10000)) return { error: "Bad peak speed." };
+  if (body.tileMode !== undefined && !TILE_MODES.includes(body.tileMode)) return { error: "Bad tile mode." };
+  if (body.features !== undefined && (!Array.isArray(body.features) || body.features.length > FEATURES.length ||
+      body.features.some((f) => !FEATURES.includes(f)) || new Set(body.features).size !== body.features.length)) return { error: "Bad features." };
   return {
     install: body.install,
     report: {
       version: body.version, os: body.os, games: body.games, consoles: body.consoles,
       streamedGB: Math.round(body.streamedGB * 10) / 10, gameStarts: body.gameStarts,
+      kinds, hoursPlayed: body.hoursPlayed || 0, peakMBps: Math.round((body.peakMBps || 0) * 10) / 10,
+      tileMode: body.tileMode || "", features: body.features || [],
     },
   };
 }
@@ -156,19 +175,27 @@ export class Tally {
 
   async work(now) {
     const since = dayOf(now - (ACTIVE_DAYS - 1) * 86400000);
-    const out = { ok: true, updated: now, days: ACTIVE_DAYS, installs: 0, games: 0, consoles: 0, streamedGB: 0, gameStarts: 0, versions: [], systems: [], daily: [] };
-    const versions = new Map(), systems = new Map();
+    const out = { ok: true, updated: now, days: ACTIVE_DAYS, installs: 0, games: 0, consoles: 0, streamedGB: 0, gameStarts: 0, hoursPlayed: 0,
+      peakMBps: 0, kinds: Object.fromEntries(KINDS.map((k) => [k, 0])), versions: [], systems: [], tileModes: [], features: [], daily: [] };
+    const versions = new Map(), systems = new Map(), modes = new Map(), features = new Map();
     for (const r of (await this.storage.list({ prefix: "i:" })).values()) {
       if (r.day < since) continue;
       out.installs++;
       out.games += r.games; out.consoles += r.consoles; out.streamedGB += r.streamedGB; out.gameStarts += r.gameStarts;
       versions.set(r.version, (versions.get(r.version) || 0) + 1);
       systems.set(r.os, (systems.get(r.os) || 0) + 1);
+      out.hoursPlayed += r.hoursPlayed || 0;
+      out.peakMBps = Math.max(out.peakMBps, r.peakMBps || 0);
+      for (const k of KINDS) out.kinds[k] += (r.kinds && r.kinds[k]) || 0;
+      if (r.tileMode) modes.set(r.tileMode, (modes.get(r.tileMode) || 0) + 1);
+      for (const f of r.features || []) features.set(f, (features.get(f) || 0) + 1);
     }
     out.streamedGB = Math.round(out.streamedGB * 10) / 10;
     const top = (m) => [...m].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, TOP).map(([name, count]) => ({ name, count }));
     out.versions = top(versions);
     out.systems = top(systems);
+    out.tileModes = top(modes);
+    out.features = [...features].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([name, count]) => ({ name, count }));
     const counts = await this.storage.list({ prefix: "d:" });
     for (let i = ACTIVE_DAYS - 1; i >= 0; i--) {
       const day = dayOf(now - i * 86400000);

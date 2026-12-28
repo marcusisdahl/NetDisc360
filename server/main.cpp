@@ -8205,8 +8205,32 @@ std::string StatsReport(const Options& o) {
     f.install=o.statsId.empty() ? std::string(32,'0') : o.statsId;
     f.version=NETDISC_VERSION;
     f.system=stats::System(InDocker);
-    { std::lock_guard<std::mutex> hold(GamesListLock); f.games=(long long)GamesList.size(); }
+    {
+        std::lock_guard<std::mutex> hold(GamesListLock);
+        f.games=(long long)GamesList.size();
+        for(size_t i=0;i<GamesList.size();++i) {
+            const IsoFile& g=GamesList[i];
+            if(g.xbe) ++f.xbox1;
+            if(g.kind==DiscIso) ++f.iso; else if(g.kind==DiscCso) ++f.compressed; else if(g.kind==DiscGod) ++f.god; else ++f.extracted;
+        }
+    }
     f.consoles=(long long)AllConsoles().size();
+    {
+        double seconds=0;
+        std::lock_guard<std::mutex> hold(PlaysLock);
+        for(std::map<std::string,Played>::const_iterator p=Plays.begin();p!=Plays.end();++p) seconds+=p->second.seconds;
+        f.hoursPlayed=(long long)(seconds/3600);
+    }
+    f.tileMode=o.tileMode;
+    // Which features are on (the Worker knows exactly these names).
+    const std::pair<const char*,bool> features[]={
+        std::make_pair("tray",InTray), std::make_pair("password",!web::PasswordHash().empty()), std::make_pair("otherDevices",o.webLan || o.webAddress!="127.0.0.1"),
+        std::make_pair("sync",!o.syncKey.empty()), std::make_pair("saveBackups",o.saveBackup), std::make_pair("savesFollow",o.saveBackup && o.saveFollow),
+        std::make_pair("tuAuto",o.tuAuto), std::make_pair("updateCheck",o.updateCheck), std::make_pair("updateAuto",o.updateAuto),
+        std::make_pair("auroraScripts",o.auroraScripts), std::make_pair("tidyAurora",o.tidyAurora), std::make_pair("autoOff",o.autoOffMinutes>0),
+        std::make_pair("showName",o.showName), std::make_pair("skipInstalled",o.skipInstalled), std::make_pair("wake",o.wake),
+    };
+    for(size_t i=0;i<sizeof(features)/sizeof(features[0]);++i) if(features[i].second) f.features.push_back(features[i].first);
     return stats::Report(f);
 }
 
