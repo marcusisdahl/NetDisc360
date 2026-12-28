@@ -32,9 +32,8 @@ Exactly this, which **Settings, Statistics** shows as it is:
   no. It lets the Worker count each install once and compare its reports.
 - `os`: one of `windows-11`, `windows-10`, `windows`, `docker`, `linux`,
   `macos`, `other`.
-- `consoles` counts the consoles known to this install, including those
-  still offline after a restart. NetDisc360 counts each address once locally
-  and sends only the number. A forgotten console counts again if it returns.
+- `consoles` counts distinct Xboxes known to this install, including those
+  still offline after a restart. Only the number goes to the Worker.
 - `kinds`: how many games are ISOs, extracted, Games on Demand, compressed
   and original Xbox games. `hoursPlayed`: all play time on that computer.
   `peakMBps`: the most streamed to all consoles in one second.
@@ -51,6 +50,21 @@ the totals after 30 days and is forgotten after 180.
 
 In Docker, `NETDISC_STATS=yes` or `no` answers the question before it's
 asked.
+
+## How consoles are counted
+
+NetDisc360 matches addresses on this server using a digest of the Xbox
+serial number, then the media sharing device ID (UDN), then a token derived
+from the network adapter's MAC address. These stay on the local network.
+The server keeps the digests and UDN in its settings. Two consoles can have
+the same name. Console controls still use individual addresses.
+
+With media sharing off, install the updated `NetDisc360.xex` on each Xbox
+and reboot it. On connection, the plugin checks for server support before
+sending the adapter token. Older clients can still connect. An address
+with no matching ID counts separately, so a previous IP saved without any
+ID may need to be forgotten on the dashboard. A forgotten address counts
+again if it reconnects. Each install does this independently.
 
 ## How activity is counted
 

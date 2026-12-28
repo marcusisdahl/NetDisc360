@@ -20,7 +20,7 @@ public:
     ~IsvrClient();
     // address is IPv4 in network byte order.
     bool Connect(DWORD address, int port, double connectSeconds);
-    bool Ping();
+    bool Ping(U64 adapterToken=0);
     // Name of ISO number index; an empty name means there is no such ISO.
     bool Name(int index, char* name /* IsvrNameBytes */);
     // Mounts by exact file name (the server matches the end of the name).

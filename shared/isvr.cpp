@@ -2,6 +2,7 @@
 // Adapted from FastFTP's NetIsoClient (shared/readbench.cpp), which was tested
 // against netiso-srv and its own fault-injecting server.
 #include "isvr.h"
+#include "console_ping.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -108,10 +109,14 @@ bool IsvrClient::Connect(DWORD address, int port, double connectSeconds) {
     }
     return true;
 }
-bool IsvrClient::Ping() {
+bool IsvrClient::Ping(U64 adapterToken) {
     unsigned char request[Header],reply[8];
-    Request(request,Ping_,0,0,0);
+    Request(request,Ping_,adapterToken ? consoleping::Probe : 0,adapterToken ? consoleping::Version : 0,0);
     if(!SendAll(request,Header) || !ReceiveAll(reply,8)) return false;
+    if(adapterToken && !memcmp(reply,consoleping::Accept,8)) {
+        Request(request,Ping_,consoleping::Adapter,adapterToken,0);
+        if(!SendAll(request,Header) || !ReceiveAll(reply,8)) return false;
+    }
     if(memcmp(reply,"ISVRokOK",8)) return Fail("Not a NetISO server");
     return true;
 }

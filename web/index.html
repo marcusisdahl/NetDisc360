@@ -5627,12 +5627,12 @@ Pages.stats = root => {
   };
   let mineKey = '';
   function drawMine(r) {
-    const key = JSON.stringify([r.here, r.share, r.lastOk, r.error, S.library.games, S.consoles.length]);
+    const key = JSON.stringify([r.here, r.share, r.lastOk, r.error, S.library.games, r.report.consoles]);
     if (key === mineKey) return;
     mineKey = key;
     fill(mine,
       tile('gamepad-2', 'Games', S.library.games.toLocaleString(), 'in your game folders'),
-      tile('monitor', 'Consoles', String(S.consoles.length), 'known to this NetDisc360'),
+      tile('monitor', 'Consoles', String(r.report.consoles), 'known to this NetDisc360'),
       tile('arrow-down', 'Streamed', bytes(r.here.streamed), 'since ' + fullDate(r.here.since).split(',')[0]),
       tile('play', 'Games started', r.here.gameStarts.toLocaleString(), 'from this NetDisc360'));
     fill(sharing, r.share === 'yes' ? h('div.setting', h('div.text', h('div.title', 'You share anonymous statistics'), h('div.help', 'Thank you. Only the totals shown in Settings, Statistics are sent.')), statsSent(r))

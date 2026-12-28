@@ -424,8 +424,10 @@ class MediaSharing(http.server.ThreadingHTTPServer):
     it: its own name (friendlyName) and fixed id (UDN)."""
     daemon_threads = True
 
-    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0):
+    def __init__(self, name="FABLE", udn="uuid:46687478-4105-2000-0000-0022484BE1C5", model="Xbox 360", host="127.0.0.1", port=0,
+                 serial="466874784105"):
         outer = self
+        self.serial = serial
         self.name, self.udn, self.model, self.asked = name, udn, model, 0
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -437,8 +439,8 @@ class MediaSharing(http.server.ThreadingHTTPServer):
                 body = ('<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major>'
                         '<minor>0</minor></specVersion><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
                         '<manufacturer>Microsoft Corporation</manufacturer><modelName>%s</modelName><modelNumber>2</modelNumber>'
-                        '<friendlyName>%s</friendlyName><serialNumber>466874784105</serialNumber><UDN>%s</UDN></device></root>'
-                        % (outer.model, outer.name, outer.udn)).encode()
+                        '<friendlyName>%s</friendlyName><serialNumber>%s</serialNumber><UDN>%s</UDN></device></root>'
+                        % (outer.model, outer.name, outer.serial, outer.udn)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", 'text/xml; charset="utf-8"')
                 self.send_header("Connection", "close")
@@ -740,8 +742,8 @@ def xbe(title_id):
 class Client:
     """The NetISO protocol, as the console's plugin speaks it."""
 
-    def __init__(self, port):
-        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+    def __init__(self, port, source=None):
+        self.conn = socket.create_connection(("127.0.0.1", port), timeout=10, source_address=(source, 0) if source else None)
 
     def close(self):
         self.conn.close()
@@ -8597,6 +8599,94 @@ class Statistics(DashboardTest):
 
     def reports(self):
         return [json.loads(l[7:]) for l in list(self.seen) if l.startswith("report ")]
+
+    def console_count(self):
+        return self.json("GET", "/api/stats")["report"]["consoles"]
+
+    def plugin(self, address, token):
+        with contextlib.closing(Client(self.port, address)) as c:
+            c.request(0, index=0x4e44, offset=1)
+            self.assertEqual(exact(c.conn, 8), b"ISVRid01")
+            c.request(0, index=0x4e49, offset=token)
+            self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+            self.assertEqual(c.ping(), b"ISVRokOK")
+
+    def saved_settings(self):
+        if not os.path.exists(self.config):
+            return ""
+        with open(self.config) as f:
+            return f.read()
+
+    def test_plugin_follows_an_ip_change_without_media_sharing(self):
+        one, two = "127.0.0.1", "127.0.0.2"
+        token = 0x81ab23456789cdef
+        self.start("--xbox", one, "--xbox", two)
+        self.plugin(one, token)
+        with contextlib.closing(Client(self.port, two)) as c:
+            self.assertEqual(c.ping(), b"ISVRokOK")
+            # An unnegotiated token, unknown version or empty token is ignored.
+            for index, offset in [(0x4e49, token), (0x4e44, 2), (0x4e49, token)]:
+                c.request(0, index=index, offset=offset)
+                self.assertEqual(exact(c.conn, 8), b"ISVRokOK")
+        self.plugin(two, 0)
+        self.assertEqual(self.console_count(), 2)
+        self.plugin(two, token)
+        self.assertEqual(self.console_count(), 1)
+        # The controls still have two distinct network destinations.
+        self.assertEqual(len(self.json("GET", "/api/state")["consoles"]), 2)
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count("%016x" % token) == 2, 20))
+        self.restart("--xbox", two)
+        self.assertEqual(self.console_count(), 1)
+        self.json("POST", "/api/stats", {"share": True})
+        self.assertTrue(self.wait_for(lambda: self.json("GET", "/api/stats")["lastOk"], 10))
+        self.assertEqual(self.json("GET", "/api/stats/everyone")["consoles"], 1)
+        self.assertTrue(self.wait_for(self.reports, 5))
+        self.assertNotIn("%016x" % token, json.dumps(self.reports()))
+        self.assertNotIn("127.0.0.", json.dumps(self.reports()))
+        self.plugin(two, token + 1)  # A different console took this address.
+        self.assertEqual(self.console_count(), 2)
+        self.json("POST", "/api/forget", {"address": one})
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(one + "|", self.saved_settings())
+
+    def test_old_media_id_matches_new_plugin(self):
+        udn = "46687478-4105-2000-0000-0022484be1c5"
+        with open(self.config, "w") as f:
+            f.write("consoles=2\nconsole1=127.0.0.1|1700000000|%s|FABLE\nconsole2=127.0.0.3|1700000000|%s|RENAMED\n" % (udn, udn))
+        self.start("--xbox", "127.0.0.2")
+        self.assertEqual(self.console_count(), 2)
+        token = hashlib.sha1(b"NetDisc360/adapter/v1" + bytes.fromhex(udn[-12:])).digest()[:8]
+        self.plugin("127.0.0.2", int.from_bytes(token, "big"))
+        self.assertEqual(self.console_count(), 1)
+        self.assertNotIn(udn, json.dumps(self.json("GET", "/api/stats")["report"]))
+
+    def test_serial_across_adapters_and_conflicting_ids(self):
+        # Identical names, two adapters on one Xbox, and a second Xbox
+        # reporting the first one's UDN. A blank serial never identifies a box.
+        first = MediaSharing()
+        self.addCleanup(first.close)
+        addresses = ["127.0.0.%d" % i for i in range(1, 6)]
+        for address, serial, udn in zip(addresses[1:],
+                                       [first.serial, "123456789012", "000000000000", ""],
+                                       [first.udn[:-1] + "6", first.udn, "uuid:invalid", "uuid:invalid"]):
+            sharing = MediaSharing(host=address, port=first.port, udn=udn, serial=serial)
+            self.addCleanup(sharing.close)
+        self.start("--name-port", str(first.port), *[arg for ip in addresses for arg in ("--xbox", ip)])
+        for address in addresses:
+            with contextlib.closing(Client(self.port, address)) as c:
+                self.assertEqual(c.ping(), b"ISVRokOK")
+        def named():
+            return all(c["name"] == "FABLE" for c in self.json("GET", "/api/state")["consoles"])
+        self.assertTrue(self.wait_for(named, 15))
+        self.assertEqual(self.console_count(), 4)
+        digest = hashlib.sha256(("NetDisc360/serial/v1" + first.serial).encode()).hexdigest()
+        self.assertTrue(self.wait_for(lambda: self.saved_settings().count(digest) == 2, 20))
+        self.assertNotIn(first.serial, self.saved_settings())
+        self.restart()
+        self.assertEqual(self.console_count(), 4)
+        report = json.dumps(self.json("GET", "/api/stats")["report"])
+        for value in (digest, first.serial, "FABLE", first.udn[5:].lower()):
+            self.assertNotIn(value, report)
 
     def test_reports_known_consoles_across_restarts(self):
         with open(self.config, "w") as f:
