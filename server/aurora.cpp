@@ -370,8 +370,8 @@ std::string PlainName(const std::string& text, size_t most) {
 }
 }
 
-bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& error) {
-    name.clear(); id.clear();
+bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, std::string& serial, std::string& error) {
+    name.clear(); id.clear(); serial.clear();
     char host[16]; AddressText(address,host,sizeof(host));
     std::string request=std::string("GET / HTTP/1.1\r\nHost: ")+host+":"+std::to_string(port)+"\r\nConnection: close\r\n\r\n";
     std::string response;
@@ -389,7 +389,10 @@ bool ConsoleName(DWORD address, int port, std::string& name, std::string& id, st
     name=PlainName(XmlText(xml,"friendlyName"),ConsoleNameMost);
     id=Lower(PlainName(XmlText(xml,"UDN"),ConsoleNameMost));
     if(!id.compare(0,5,"uuid:")) id.erase(0,5);
-    if(name.empty()) { error="it has no name"; return false; }
+    serial=XmlText(xml,"serialNumber");
+    if(serial.size()!=12 || serial.find_first_not_of("0123456789")!=std::string::npos ||
+       serial.find_first_not_of(serial[0])==std::string::npos) serial.clear();
+    if(name.empty() && id.empty() && serial.empty()) { error="it has no name or id"; return false; }
     return true;
 }
 
@@ -763,16 +766,18 @@ pcall(NetDiscBaseVersions)
    -- An entry that is off, in a place the console doesn't read, while the same
    -- update has an entry in the console's place on the same drive, can never
    -- work: it goes from Aurora's list (only the entry, never a file).
-   local readOff, off = pcall(Sql.ExecuteFetchRows, "SELECT Id, Hash, TitleId, MediaId, FileName, LivePath, LiveDeviceId FROM TitleUpdates WHERE Id NOT IN (SELECT TitleUpdateId FROM Config.ActiveTitleUpdates)")
+   local readOff, off = pcall(Sql.ExecuteFetchRows, "SELECT Id, Hash, TitleId, MediaId, FileName, LivePath, LiveDeviceId, BackupPath FROM TitleUpdates WHERE Id NOT IN (SELECT TitleUpdateId FROM Config.ActiveTitleUpdates)")
    if not readOff or off == nil then return end
    for _, row in pairs(off) do
       local id, titleId, mediaId = tonumber(row.Id), tonumber(row.TitleId), tonumber(row.MediaId)
       if id ~= nil and titleId ~= nil and mediaId ~= nil and row.Hash ~= nil and row.Hash ~= "" and row.FileName ~= nil then
          local place = "\\Content\\0000000000000000\\" .. string.format("%08X", titleId % 4294967296) .. "\\000B0000\\"
          if string.sub(row.FileName, 1, 3) == "TU_" then place = "\\Cache\\" end
-         if string.lower(row.LivePath or "") ~= string.lower(place) then
+         -- Keep the only record of a backup, and never match unknown drives.
+         if (row.LiveDeviceId or "") ~= "" and string.lower(row.LivePath or "") ~= string.lower(place) then
+            local needCopy = (row.BackupPath or "") ~= "" and " AND IFNULL(BackupPath, '') <> ''" or ""
             local readTwin, twins = pcall(Sql.ExecuteFetchRows, "SELECT Id FROM TitleUpdates WHERE Hash = " .. quote(row.Hash) .. " AND TitleId = " .. string.format("%.0f", titleId) ..
-               " AND MediaId = " .. string.format("%.0f", mediaId) .. " AND IFNULL(LiveDeviceId, '') = " .. quote(row.LiveDeviceId) .. " AND LOWER(IFNULL(LivePath, '')) = " .. quote(string.lower(place)) .. " AND Id <> " .. string.format("%.0f", id) .. " LIMIT 1")
+               " AND MediaId = " .. string.format("%.0f", mediaId) .. " AND IFNULL(LiveDeviceId, '') = " .. quote(row.LiveDeviceId) .. " AND LOWER(IFNULL(LivePath, '')) = " .. quote(string.lower(place)) .. needCopy .. " AND Id <> " .. string.format("%.0f", id) .. " LIMIT 1")
             if readTwin and twins ~= nil and twins[1] ~= nil then
                pcall(Sql.Execute, "DELETE FROM TitleUpdates WHERE Id = " .. string.format("%.0f", id) .. " AND Id NOT IN (SELECT TitleUpdateId FROM Config.ActiveTitleUpdates)")
             end

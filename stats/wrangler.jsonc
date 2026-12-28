@@ -1,0 +1,18 @@
+// NetDisc360's anonymous usage statistics (see src/worker.js and README.md).
+// Deploy from this folder with `npx wrangler deploy`; nothing else to make
+// first (the totals live in a Durable Object's own storage).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "netdisc360-stats",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-07-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/v1/*"]
+  },
+  "durable_objects": { "bindings": [{ "name": "TALLY", "class_name": "Tally" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Tally"] }],
+  // Off: request logs would keep each sender's address, which this never wants.
+  "observability": { "enabled": false }
+}
