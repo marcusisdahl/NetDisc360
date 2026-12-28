@@ -66,9 +66,6 @@ try {
     if ($LASTEXITCODE) { throw 'make_systemlink.py failed.' }
     & $msbuild server\NetDisc.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /v:minimal /nologo
     if ($LASTEXITCODE) { throw 'Server compilation failed. It needs the Visual Studio "Desktop development with C++" workload.' }
-    # NetDisc360.ini: the example plugin settings attached to the release
-    # next to NetDisc360.xex (server=192.168.1.1 until it's filled in).
-    Copy-Item -LiteralPath store\NetDisc360.ini -Destination build\NetDisc360.ini -Force
     if ($Tests) {
         & python tests\test_generator.py
         if ($LASTEXITCODE) { throw 'Generator tests failed.' }

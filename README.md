@@ -78,8 +78,8 @@ Keep your games on your PC or NAS and play them on your Xbox 360 just like insta
 
 You need a modded Xbox 360 with DashLaunch and Aurora, and a Windows PC or a NAS with your games on the same network. [What you need](#what-you-need) links to each of them.
 
-1. From the [latest release](../../releases/latest), download **`NetDisc360.exe`** for the PC, and **`NetDisc360.xex`** and **`NetDisc360.ini`** for the console. (On Linux or a NAS, skip the exe and use [Docker](#quick-install-with-docker-compose).)
-2. Copy `NetDisc360.xex` and `NetDisc360.ini` to the root of your USB drive. Open `NetDisc360.ini` in Notepad and change `server=192.168.1.1` to your PC's IP address.
+1. From the [latest release](../../releases/latest), download **`NetDisc360.exe`** for the PC and **`NetDisc360-<version>.7z`** for the console. (On Linux or a NAS, skip the exe and use [Docker](#quick-install-with-docker-compose).)
+2. Unpack the 7z onto the root of your USB drive. It holds `NetDisc360.xex` (the plugin), `NetDisc360.ini`, a readme and the license. Open `NetDisc360.ini` in Notepad and change `server=192.168.1.1` to your PC's IP address.
 3. Add the plugin to DashLaunch's `launch.ini` on the same drive:
 
    ```ini
@@ -101,7 +101,7 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 - **A modded Xbox 360** on the same network as your PC. RGH and JTAG consoles work, and so do stock consoles with [BadUpdate](https://github.com/grimdoomer/Xbox360BadUpdate) or ABadAvatar 1.3 (see ConsoleMods' [BadUpdate guide](https://consolemods.org/wiki/BadUpdate)), with [XeUnshackle](https://github.com/Byrom90/XeUnshackle) or [XeUnshackle-Max](https://github.com/klofi/XeUnshackle-Max). NetDisc360 is developed on ABadAvatar 1.3 with XeUnshackle-Max, which carries on into Aurora by itself after the console starts (auto continue).
 - **[Aurora](https://consolemods.org/wiki/Xbox_360:Aurora)**, the dashboard your games show up in (tested with 0.7b.2), and **[DashLaunch](https://consolemods.org/wiki/Xbox_360:DashLaunch)**, which loads the plugins at boot.
-- **`NetDisc360.xex`** and its settings file **`NetDisc360.ini`** from this project's [Releases](../../releases) page. The plugin makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
+- **`NetDisc360.xex`** and its settings file **`NetDisc360.ini`**, both in the `NetDisc360-<version>.7z` on this project's [Releases](../../releases) page. The plugin makes a game on the server look like a disc in the console's drive, and ties the games to Aurora. You no longer need cOz's NetISO plugin (`NetISO.xex`) or the NetISO kit's modified `Nova.xex`; see [Coming from NetISO.xex](#coming-from-netisoxex) if you use them now.
 
 **On your PC or NAS**
 
@@ -112,17 +112,17 @@ NetDisc360 brings the PC side and the console plugin that ties it to Aurora. The
 
 ## Install
 
-**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you which release the `NetDisc360.xex` on your console comes from.
+**Checking a download.** GitHub shows each release file's SHA-256 next to it on the release page. To compare, run `Get-FileHash NetDisc360.exe` in PowerShell on Windows, or `sha256sum NetDisc360.exe` on Linux. 7-Zip also checks the 7z's contents as it unpacks. The in-app update checks `NetDisc360.exe` by itself, and the dashboard's console check tells you which release the `NetDisc360.xex` on your console comes from.
 
 ### 1. Set up the console
 
-1. **Copy `NetDisc360.xex` and `NetDisc360.ini` from the release to the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
+1. **Unpack `NetDisc360-<version>.7z` onto the root of your USB drive** (the one DashLaunch reads `launch.ini` from):
 
    ```
    Usb:\
      launch.ini
-     NetDisc360.xex
-     NetDisc360.ini      <- you fill it in in step 2
+     NetDisc360.xex      <- from the 7z
+     NetDisc360.ini      <- from the 7z, you fill it in in step 2
      NetUsb360.xex       <- optional, see More Xbox 360 homebrew
    ```
 
@@ -653,7 +653,7 @@ You need Visual Studio 2022 with the "Desktop development with C++" workload, an
 
 This makes `build\NetDisc360.exe` (with the launcher built in), `build\NetDisc360.xex`, and `build\NetISO Sync\` (the launchers, which the exe carries; the Docker image takes them out of the release's `NetDisc360.exe`; for using them without NetDisc360's server, see [NetISO Sync](docs/how-it-works.md#netiso-sync-for-other-netiso-servers)). The Docker image builds the server for Linux from the same source; see the [`Dockerfile`](Dockerfile).
 
-The build also puts the example [`NetDisc360.ini`](store/NetDisc360.ini) in `build\`, for the release. After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes `build\NetDisc360-<version>-homebrew-store.7z` for the Xbox 360 Homebrew Store, with `NetDisc360.xex`, [`store\readme.txt`](store/readme.txt) and the license, which the store unpacks into `Apps\NetDisc360\`, and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
+After a build, `.\store\package.ps1` (needs [7-Zip](https://www.7-zip.org/)) makes the console download `build\NetDisc360-<version>.7z`, with `NetDisc360.xex`, the example [`NetDisc360.ini`](store/NetDisc360.ini), [`store\readme.txt`](store/readme.txt) and the license (the Xbox 360 Homebrew Store unpacks the same 7z into `Apps\NetDisc360\`), and `build\NetDisc360-<version>.ini`, the store entry made from [`store\consolemods.ini`](store/consolemods.ini).
 
 Pull requests go to the [`dev` branch](https://github.com/marcusisdahl/NetDisc360/tree/dev), not `main`: each change there is published as the `dev` Docker image for testing, and `main` only gets `dev` merged into it for a release. To make a release, see [RELEASING.md](RELEASING.md).
 

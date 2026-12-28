@@ -11,14 +11,13 @@ The Xbox launchers can only be built on the PC with the Xbox 360 SDK, so CI can'
 
 0. On `dev`, the README's Quick install downloads `docker-compose.yml` and `.env.example` from the `dev` branch (`raw.githubusercontent.com/marcusisdahl/NetDisc360/dev/...`). In the pull request from `dev` into `main`, change those two links to `main`, check CI is green, test the `dev` image and a build from it, and merge it; then merge `main` back into `dev` and set the links to `dev` again. Steps 1 to 6 happen on `main`.
 1. Set the new version in `server/version.h` (`NETDISC_VERSION` and `NETDISC_VERSION_NUMBERS`) and commit it: on `dev` it carries `-dev` (`1.1.0-dev`), which comes off for the release (`1.1.0`). After the release, set `dev` to the next one (`1.2.0-dev`). The tag must be that version with a `v` in front: the installed apps compare it with their own version to see that an update is out, and the Docker workflow stops if the two differ.
-2. On the PC with Visual Studio and the Xbox 360 SDK, on the commit to release: `.\build.ps1 -Tests`, then `.\store\package.ps1` (needs 7-Zip) for the Xbox 360 Homebrew Store files.
+2. On the PC with Visual Studio and the Xbox 360 SDK, on the commit to release: `.\build.ps1 -Tests`, then `.\store\package.ps1` (needs 7-Zip) for the console 7z and the Homebrew Store entry.
 3. Test on a console: the new `NetDisc360.xex` (without NetISO.xex in launch.ini), and a game started from its tile with the new `NetDisc360.exe`.
 4. On GitHub, draft a new release with a tag like `v1.0.0`, and attach these files from `build\` **before publishing**:
    - `NetDisc360.exe` (exactly this name: the in-app update looks for it)
-   - `NetDisc360.xex` (the console plugin; `NetIsoTiles.xex` up to 1.0)
+   - `NetDisc360-<version>.7z`, the console download (from `.\store\package.ps1`): `NetDisc360.xex`, the example `NetDisc360.ini` (`server=192.168.1.1`), `readme.txt` and the license. The Homebrew Store uses the same file.
+   - `NetDisc360.xex` on its own too (the console plugin; `NetIsoTiles.xex` up to 1.0): the dashboard's console check finds the plugin's version by matching its SHA-256 with this file.
    - `NetDisc360.exe.sig`, once `NETDISC_UPDATE_KEY` is set in `server/version.h`: `python tools\sign_release.py sign <your key.pem> build\NetDisc360.exe` makes it. Builds with a key install an update only when its signature matches, so a release without it can't be installed from the app. To start signing: `python tools\sign_release.py new-key <somewhere safe, outside the repo>\netdisc-update.pem`, put the printed key in `version.h`, and release; from that version on, sign every release.
-   - `NetDisc360.ini` (the example plugin settings, `server=192.168.1.1`; `build.ps1` copies it from `store\`)
-   - `NetDisc360-<version>-homebrew-store.7z` (only the Homebrew Store downloads it: `NetDisc360.xex`, its `readme.txt` and the license)
 
    Nothing else: `NetISO Sync` isn't a release file any more (it is for other NetISO servers, see `docs/how-it-works.md`). GitHub shows each file's SHA-256 on the release page, so no checksum file is needed.
 
@@ -30,9 +29,8 @@ Start the release notes with the downloads, so nobody has to guess which file is
 | File | For |
 |---|---|
 | `NetDisc360.exe` | The server for your Windows PC. Linux or a NAS: the Docker image `ghcr.io/marcusisdahl/netdisc360`. |
-| `NetDisc360.xex` | The console plugin. Copy it to your USB drive and add it to `launch.ini`. |
-| `NetDisc360.ini` | The plugin's settings. Copy it next to `NetDisc360.xex` and change `server=192.168.1.1` to your PC's address. |
-| `NetDisc360-<version>-homebrew-store.7z` | Only for the Xbox 360 Homebrew Store; you don't need it. |
+| `NetDisc360-<version>.7z` | Everything for the console: `NetDisc360.xex`, `NetDisc360.ini`, a readme and the license. Unpack it onto your USB drive and set `server=` in `NetDisc360.ini` to your PC's address. |
+| `NetDisc360.xex` | Only the plugin, to update a console that is set up already. |
 ```
 
 Write the rest of the release notes for people updating: the dashboard shows them under **Settings > Updates** before they install. Say when `NetDisc360.xex` changed, since that one is copied to the console by hand. Mark a test version as a pre-release: only those who turn on **Include test versions** are offered it.
